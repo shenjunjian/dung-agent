@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>duang-agent · UI 原型</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- PROTOTYPE: 静态高保真可点击原型。仅用于确认信息架构与交互，不是生产实现。 -->
+  <a class="skip-link" href="#main">跳到主内容</a>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="最近项目">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div class="brand-copy">
+          <strong>duang-agent</strong>
+          <small>模块意图工作台</small>
+        </div>
+        <button class="icon-button sidebar-collapse" id="sidebarCollapse" type="button" aria-label="折叠最近项目" aria-expanded="true" title="折叠最近项目" data-icon="collapse"></button>
+      </div>
+      <div class="sidebar-search">
+        <span class="inline-icon" data-icon="search" aria-hidden="true"></span>
+        <label class="sr-only" for="projectSearch">搜索项目</label>
+        <input id="projectSearch" type="search" placeholder="搜索项目或路径" autocomplete="off">
+        <kbd>/</kbd>
+      </div>
+      <div class="sidebar-section-head">
+        <span>最近项目</span>
+        <button class="text-button" id="addProject" type="button" aria-label="添加示例项目（原型）">+ 添加</button>
+      </div>
+      <nav class="project-list" id="projectList" aria-label="项目列表"></nav>
+      <div class="sidebar-foot">
+        <div class="status-row"><span class="status-dot" aria-hidden="true"></span><span>本机工作区 · 原型模式</span></div>
+        <div class="sidebar-count" id="projectCount">0 个项目</div>
+      </div>
+    </aside>
+
+    <div class="rail" id="rail" hidden>
+      <button class="icon-button" id="sidebarExpand" type="button" aria-label="展开最近项目" aria-expanded="false" title="展开最近项目" data-icon="expand"></button>
+      <span>最近项目</span>
+    </div>
+
+    <main class="main" id="main">
+      <header class="topbar">
+        <div class="project-heading">
+          <div class="heading-line">
+            <span class="root-pill">项目根结点</span>
+            <h1 id="projectTitle">duang-agent</h1>
+            <span class="saved-pill" id="savedPill" hidden>已保存到本机</span>
+          </div>
+          <p class="project-path" id="projectPath" title=""></p>
+        </div>
+        <div class="topbar-actions">
+          <div class="stats" aria-label="项目关系统计">
+            <span><b id="moduleCount">0</b> 模块</span>
+            <span><b id="dependencyCount">0</b> 依赖</span>
+          </div>
+          <button class="button button-primary" id="openGlobal" type="button" data-icon="settings" aria-haspopup="dialog">全局设置</button>
+        </div>
+      </header>
+
+      <section class="workspace" aria-label="无限画布">
+        <div class="canvas-toolbar" role="toolbar" aria-label="画布工具">
+          <div class="tool-group" aria-label="添加模块">
+            <button class="tool-button" id="addLogic" type="button" title="添加逻辑模块（原型）" data-icon="plus">逻辑模块</button>
+            <button class="tool-button" id="addUi" type="button" title="添加 UI 模块（原型）" data-icon="plus">UI 模块</button>
+          </div>
+          <div class="tool-divider" aria-hidden="true"></div>
+          <div class="tool-group">
+            <button class="icon-button" id="zoomOut" type="button" aria-label="缩小画布" title="缩小" data-icon="minus"></button>
+            <output class="zoom-value" id="zoomValue" aria-live="polite">100%</output>
+            <button class="icon-button" id="zoomIn" type="button" aria-label="放大画布" title="放大" data-icon="plus"></button>
+            <button class="tool-button compact" id="zoomReset" type="button" title="重置视图（原型）">适应画布</button>
+          </div>
+          <div class="tool-divider" aria-hidden="true"></div>
+          <div class="tool-group">
+            <button class="tool-button compact" id="toggleInspector" type="button" aria-pressed="true" title="显示或隐藏详情面板">详情</button>
+            <button class="tool-button compact" id="showData" type="button" title="查看 project.json 草案">数据结构</button>
+          </div>
+        </div>
+
+        <div class="canvas-viewport" id="canvasViewport" tabindex="0" aria-label="模块关系画布。方向键平移，加号和减号缩放；选中模块后 Enter 打开设置。">
+          <div class="canvas-world" id="canvasWorld">
+            <svg class="edges" id="edges" aria-hidden="true"></svg>
+            <div class="nodes" id="nodes"></div>
+            <div class="canvas-label" aria-hidden="true">PROJECT ROOT / 无限画布</div>
+          </div>
+        </div>
+
+        <div class="legend" aria-label="画布图例">
+          <span><i class="swatch logic"></i>逻辑模块</span>
+          <span><i class="swatch ui"></i>UI 模块</span>
+          <span><i class="swatch container"></i>容器</span>
+          <span><i class="line-key" aria-hidden="true"></i>依赖方向</span>
+          <span class="legend-hint">滚轮平移 · Ctrl + 滚轮缩放 · 拖动空白处平移</span>
+        </div>
+
+        <aside class="inspector" id="inspector" aria-label="模块详情">
+          <div class="inspector-head">
+            <div>
+              <span class="eyebrow">选中模块</span>
+              <h2 id="inspectorTitle">未选择模块</h2>
+            </div>
+            <button class="icon-button" id="closeInspector" type="button" aria-label="关闭详情面板" title="关闭" data-icon="close"></button>
+          </div>
+          <div class="inspector-body" id="inspectorBody">
+            <div class="empty-inspector">
+              <span class="empty-glyph" data-icon="cursor" aria-hidden="true"></span>
+              <p>点击画布中的模块，查看契约详情。</p>
+              <button class="button button-secondary" id="inspectorOpenGlobal" type="button">查看全局描述</button>
+            </div>
+          </div>
+        </aside>
+
+        <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <section class="modal" id="globalModal" role="dialog" aria-modal="true" aria-labelledby="globalModalTitle" hidden>
+      <header class="modal-header">
+        <div>
+          <span class="eyebrow">根目录 AGENTS.md</span>
+          <h2 id="globalModalTitle">全局项目描述</h2>
+          <p>所有字段将作为项目根结点的长期意图，由 AI 生成并写入本机。</p>
+        </div>
+        <button class="icon-button modal-close" type="button" aria-label="关闭全局设置" title="关闭" data-icon="close"></button>
+      </header>
+      <div class="modal-content">
+        <div class="modal-grid">
+          <div class="form-column">
+            <div class="field">
+              <label for="g-title">项目名称</label>
+              <input id="g-title" data-global-field="title" type="text" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="g-goal">项目目标</label>
+              <textarea id="g-goal" data-global-field="goal" rows="2"></textarea>
+            </div>
+            <div class="field">
+              <label for="g-framework">项目架构 / 使用框架</label>
+              <textarea id="g-framework" data-global-field="framework" rows="2"></textarea>
+            </div>
+            <div class="field">
+              <label for="g-deliverables">交付产物</label>
+              <textarea id="g-deliverables" data-global-field="deliverables" rows="2"></textarea>
+            </div>
+            <div class="field">
+              <label for="g-start">启动命令</label>
+              <input id="g-start" data-global-field="startCommand" type="text" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="g-constraints">约束</label>
+              <textarea id="g-constraints" data-global-field="constraints" rows="3"></textarea>
+              <p class="helper">lint、ts、test、注释等要求；同样写入根目录 AGENTS.md。</p>
+            </div>
+          </div>
+          <div class="form-column">
+            <div class="field">
+              <label for="g-ui">UI 规范</label>
+              <textarea id="g-ui" data-global-field="uiSpec" rows="3"></textarea>
+            </div>
+            <div class="field">
+              <label for="g-adr">架构决策记录（ADR）</label>
+              <textarea id="g-adr" data-global-field="adr" rows="5"></textarea>
+              <p class="helper">记录难以逆转的决策、被否决或替代后影响很大的方案。</p>
+            </div>
+            <div class="field">
+              <label for="g-glossary">术语表</label>
+              <textarea id="g-glossary" data-global-field="glossary" rows="4"></textarea>
+              <p class="helper">每行一条：允许术语 | 避免术语 | 说明。</p>
+            </div>
+            <div class="spec-preview">
+              <div class="spec-preview-head"><span data-icon="file" aria-hidden="true"></span> AGENTS.md 预览</div>
+              <pre id="globalSpecPreview" aria-label="AGENTS.md 预览"></pre>
+            </div>
+          </div>
+        </div>
+        <section class="grill-panel" aria-label="grill me 模拟追问">
+          <div class="grill-head">
+            <div>
+              <span class="eyebrow">AI · @openai/codex-sdk + 本机 codex-cli</span>
+              <h3>grill me</h3>
+            </div>
+            <span class="grill-step" id="globalGrillStep" aria-live="polite">准备就绪</span>
+          </div>
+          <p class="grill-notice">原型演示：AI 追问与本机写入均为本地模拟，不调用 codex-cli。</p>
+          <div class="chat-log" id="globalChat" aria-live="polite"></div>
+          <div class="grill-actions">
+            <label class="sr-only" for="globalGrillInput">回答 AI 追问（原型）</label>
+            <input id="globalGrillInput" type="text" placeholder="输入回答，或点击 grill me 查看模拟流程" autocomplete="off">
+            <button class="button button-secondary" id="globalGrillSend" type="button">发送回答</button>
+            <button class="button button-accent" id="globalGrill" type="button" data-icon="spark">grill me</button>
+          </div>
+        </section>
+      </div>
+      <footer class="modal-footer">
+        <span class="save-note" id="globalSaveNote" aria-live="polite">原型不会改写真实文件</span>
+        <div class="footer-actions">
+          <button class="button button-quiet modal-cancel" type="button">取消</button>
+          <button class="button button-primary" id="saveGlobal" type="button" data-icon="save">保存</button>
+        </div>
+      </footer>
+    </section>
+
+    <section class="modal" id="moduleModal" role="dialog" aria-modal="true" aria-labelledby="moduleModalTitle" hidden>
+      <header class="modal-header">
+        <div>
+          <span class="eyebrow">模块文件夹 / AGENTS.md</span>
+          <h2 id="moduleModalTitle">模块设置</h2>
+          <p>固定输入、输出、依赖与高保真资料，让 AI 可以独立重建这个模块。</p>
+        </div>
+        <button class="icon-button modal-close" type="button" aria-label="关闭模块设置" title="关闭" data-icon="close"></button>
+      </header>
+      <div class="modal-content">
+        <div class="modal-grid">
+          <div class="form-column">
+            <div class="field">
+              <label for="m-name">模块名称</label>
+              <input id="m-name" data-module-field="name" type="text" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="m-id">模块 id <span class="required" aria-hidden="true">*</span></label>
+              <input id="m-id" data-module-field="id" type="text" autocomplete="off" required>
+              <p class="helper">项目内唯一；对应唯一文件夹。</p>
+            </div>
+            <div class="field">
+              <label for="m-path">模块路径 <span class="required" aria-hidden="true">*</span></label>
+              <input id="m-path" data-module-field="path" type="text" autocomplete="off" required>
+            </div>
+            <div class="field">
+              <label for="m-purpose">模块功能</label>
+              <textarea id="m-purpose" data-module-field="purpose" rows="4"></textarea>
+            </div>
+            <div class="field">
+              <label for="m-kind">模块类型</label>
+              <select id="m-kind" data-module-field="kind">
+                <option value="logic">逻辑模块</option>
+                <option value="ui">UI 模块</option>
+                <option value="container">容器模块</option>
+              </select>
+            </div>
+            <label class="switch-row" for="m-isUi">
+              <input id="m-isUi" data-module-field="isUI" type="checkbox">
+              <span class="switch" aria-hidden="true"></span>
+              <span><strong>是否为 UI 模块</strong><small>开启后需要填写高保真资料与绑定变量 / 函数。</small></span>
+            </label>
+          </div>
+          <div class="form-column">
+            <div class="field">
+              <label for="m-depends">依赖模块</label>
+              <textarea id="m-depends" data-module-field="dependsOn" rows="2"></textarea>
+              <p class="helper">逗号分隔的模块 id；箭头从被依赖模块指向当前模块。</p>
+            </div>
+            <div class="field">
+              <label for="m-imports">import</label>
+              <textarea id="m-imports" data-module-field="imports" rows="2"></textarea>
+            </div>
+            <div class="field">
+              <label for="m-exports">export</label>
+              <textarea id="m-exports" data-module-field="exports" rows="2"></textarea>
+            </div>
+            <div class="field">
+              <label for="m-uiSpec">高保真 / UI 描述</label>
+              <textarea id="m-uiSpec" data-module-field="uiSpec" rows="3"></textarea>
+            </div>
+            <div class="field">
+              <label for="m-bindings">依赖的变量与函数</label>
+              <textarea id="m-bindings" data-module-field="bindings" rows="2"></textarea>
+              <p class="helper">每行一条：模块 id · 变量 / 函数。</p>
+            </div>
+            <div class="field">
+              <label for="m-assets">资源路径</label>
+              <textarea id="m-assets" data-module-field="assets" rows="2"></textarea>
+              <p class="helper">保存原型图或其它资料，例如 ui/主界面.png。</p>
+            </div>
+            <div class="spec-preview">
+              <div class="spec-preview-head"><span data-icon="file" aria-hidden="true"></span> 本模块 AGENTS.md 预览</div>
+              <pre id="moduleSpecPreview" aria-label="模块 AGENTS.md 预览"></pre>
+            </div>
+          </div>
+        </div>
+        <section class="grill-panel" aria-label="grill me 模拟追问">
+          <div class="grill-head">
+            <div>
+              <span class="eyebrow">AI · 多轮追问直到契约明确</span>
+              <h3>grill me</h3>
+            </div>
+            <span class="grill-step" id="moduleGrillStep" aria-live="polite">准备就绪</span>
+          </div>
+          <p class="grill-notice">原型演示：AI 追问与本机写入均为本地模拟，不调用 codex-cli。</p>
+          <div class="chat-log" id="moduleChat" aria-live="polite"></div>
+          <div class="grill-actions">
+            <label class="sr-only" for="moduleGrillInput">回答 AI 追问（原型）</label>
+            <input id="moduleGrillInput" type="text" placeholder="输入回答，或点击 grill me 查看模拟流程" autocomplete="off">
+            <button class="button button-secondary" id="moduleGrillSend" type="button">发送回答</button>
+            <button class="button button-accent" id="moduleGrill" type="button" data-icon="spark">grill me</button>
+          </div>
+        </section>
+      </div>
+      <footer class="modal-footer">
+        <span class="save-note" id="moduleSaveNote" aria-live="polite">原型不会改写真实文件</span>
+        <div class="footer-actions">
+          <button class="button button-danger" id="deleteModule" type="button" data-icon="trash">删除模块</button>
+          <button class="button button-quiet modal-cancel" type="button">取消</button>
+          <button class="button button-primary" id="saveModule" type="button" data-icon="save">保存</button>
+        </div>
+      </footer>
+    </section>
+
+    <section class="modal data-modal" id="dataModal" role="dialog" aria-modal="true" aria-labelledby="dataModalTitle" hidden>
+      <header class="modal-header">
+        <div>
+          <span class="eyebrow">AI 设计的格式草案</span>
+          <h2 id="dataModalTitle">project.json 数据结构</h2>
+          <p>项目、模块、依赖、画布视口都在同一个 JSON 对象中。右侧内容会随原型操作实时变化。</p>
+        </div>
+        <button class="icon-button modal-close" type="button" aria-label="关闭数据结构" title="关闭" data-icon="close"></button>
+      </header>
+      <div class="modal-content data-content">
+        <div class="data-outline" id="dataOutline"></div>
+        <pre class="data-code" id="dataCode" aria-label="project.json 实时预览"></pre>
+      </div>
+      <footer class="modal-footer">
+        <span class="save-note">完整初始草案见 ui/project.example.json</span>
+        <div class="footer-actions">
+          <button class="button button-secondary" id="copyData" type="button" data-icon="copy">复制 JSON</button>
+          <button class="button button-primary modal-cancel" type="button">完成</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <script src="icons.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
