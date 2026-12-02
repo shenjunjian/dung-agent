@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>duang-agent · 模块意图工作台（ui1 原型）</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip-link" href="#detail-title">跳到模块内容</a>
+
+<!-- ══ 顶栏 ══ -->
+<header class="topbar">
+  <div class="brand" title="duang-agent · 意图先行，按模块重建">
+    <svg class="brand-logo" width="28" height="28" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="lg-brand" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#34D873"/>
+          <stop offset="1" stop-color="#0EA5E9"/>
+        </linearGradient>
+      </defs>
+      <rect width="32" height="32" rx="8.5" fill="url(#lg-brand)"/>
+      <g class="brand-loop" fill="none" stroke="#04121F" stroke-width="2.4" stroke-linecap="round">
+        <path d="M23.8,11.5 A9,9 0 0 0 8.6,11.2"/>
+        <path d="M8.2,20.5 A9,9 0 0 0 23.4,20.8"/>
+      </g>
+      <path class="brand-loop" d="M7.3,13.4 L11.2,11.2 L7.1,8.7 Z" fill="#04121F"/>
+      <path class="brand-loop" d="M24.7,18.6 L20.8,20.8 L24.9,23.3 Z" fill="#04121F"/>
+      <rect x="12.4" y="12.4" width="7.2" height="7.2" rx="1.8" fill="#04121F"/>
+      <rect x="14.6" y="14.6" width="2.8" height="2.8" rx="0.7" fill="#34D873"/>
+    </svg>
+    <span class="brand-name">duang-agent</span>
+    <span class="brand-tag">原型</span>
+    <button id="btn-settings" class="icon-btn brand-settings" type="button" aria-label="设置：模型连接与 Skills" title="设置">
+      <span data-icon="gear"></span>
+    </button>
+  </div>
+
+  <button id="btn-open-project" class="btn btn-primary" type="button">
+    <span data-icon="folder-open"></span>打开项目
+  </button>
+
+  <div class="project-path" id="project-path" title="">
+    <span data-icon="folder" class="path-ic"></span>
+    <span id="project-path-text" class="path-text">未打开项目</span>
+    <button id="btn-copy-path" class="icon-btn" type="button" aria-label="复制项目路径" hidden>
+      <span data-icon="copy"></span>
+    </button>
+  </div>
+
+  <div class="menu-wrap">
+    <button id="btn-recent" class="btn btn-ghost" type="button" aria-haspopup="menu" aria-expanded="false">
+      <span data-icon="clock"></span>最近项目<span data-icon="chevron-down" class="caret"></span>
+    </button>
+    <div id="recent-menu" class="menu" role="menu" aria-label="最近打开的项目" hidden></div>
+  </div>
+
+  <div class="topbar-spacer"></div>
+
+  <div class="view-switch" role="group" aria-label="视图切换">
+    <button id="btn-view-detail" class="seg-btn is-active" type="button" aria-pressed="true">
+      <span data-icon="file-text"></span>模块详情
+    </button>
+    <button id="btn-view-overview" class="seg-btn" type="button" aria-pressed="false">
+      <span data-icon="graph"></span>概览视图
+    </button>
+  </div>
+</header>
+
+<!-- ══ 主体 ══ -->
+<div class="workspace">
+
+  <!-- 左侧：模块树 -->
+  <aside class="sidebar" aria-label="模块树面板">
+    <div class="sidebar-head">
+      <span class="sidebar-title"><span data-icon="list-tree"></span>模块树</span>
+      <button id="btn-collapse-all" class="icon-btn" type="button" aria-label="折叠全部模块" title="折叠全部">
+        <span data-icon="collapse-all"></span>
+      </button>
+    </div>
+    <div class="tree-search">
+      <span data-icon="search" class="search-ic"></span>
+      <input id="tree-filter" type="search" placeholder="筛选模块…（按 / 聚焦）" aria-label="筛选模块">
+    </div>
+    <div class="tree-scroll">
+      <ul id="module-tree" class="tree" role="tree" aria-label="项目模块树"></ul>
+      <p id="tree-empty" class="tree-empty" hidden>没有匹配的模块</p>
+    </div>
+    <div class="sidebar-foot">
+      <p id="tree-stats" class="tree-stats"></p>
+    </div>
+  </aside>
+
+  <!-- 右侧：详情视图 -->
+  <main id="view-detail" class="detail" aria-label="模块详情">
+    <div id="detail-empty" class="empty-state" hidden>
+      <span data-icon="folder-open" data-icon-size="40"></span>
+      <h2>打开一个项目开始</h2>
+      <p>选择项目文件夹后，这里会显示 root 与子模块的意图（AGENTS.md）。</p>
+      <button class="btn btn-primary" type="button" data-action="open-project">
+        <span data-icon="folder-open"></span>打开项目
+      </button>
+    </div>
+
+    <div id="detail-body" class="detail-body">
+      <nav id="detail-crumbs" class="crumbs" aria-label="模块位置"></nav>
+
+      <div class="detail-head">
+        <div class="detail-head-main">
+          <h1 id="detail-title" class="detail-title" tabindex="-1">—</h1>
+          <button id="detail-id" class="id-chip" type="button" title="点击复制模块 id">
+            <span class="id-chip-label">id</span><code id="detail-id-text">—</code>
+            <span data-icon="copy" class="id-copy-ic"></span>
+          </button>
+          <span id="detail-kind" class="badge">—</span>
+          <span id="detail-build-badge" class="badge badge-build" hidden></span>
+        </div>
+        <div class="detail-head-tools">
+          <span id="dirty-badge" class="badge badge-dirty" hidden>未保存</span>
+          <button id="btn-save" class="btn btn-ghost btn-sm" type="button" hidden>
+            <span data-icon="save"></span>保存 <kbd>Ctrl+S</kbd>
+          </button>
+          <div class="mode-switch" role="group" aria-label="预览或编辑">
+            <button id="btn-mode-preview" class="seg-btn seg-sm is-active" type="button" aria-pressed="true">
+              <span data-icon="eye"></span>预览
+            </button>
+            <button id="btn-mode-edit" class="seg-btn seg-sm" type="button" aria-pressed="false">
+              <span data-icon="edit"></span>编辑
+            </button>
+          </div>
+          <button id="btn-open-folder" class="icon-btn" type="button" aria-label="在资源管理器中打开模块文件夹（演示）" title="打开模块文件夹">
+            <span data-icon="external"></span>
+          </button>
+        </div>
+      </div>
+
+      <p class="spec-path"><span data-icon="file-text"></span><code id="spec-path-text">AGENTS.md</code></p>
+
+      <div class="spec-wrap">
+        <article id="spec-preview" class="md" aria-label="AGENTS.md 预览"></article>
+        <textarea id="spec-editor" class="spec-editor" aria-label="AGENTS.md 编辑器" spellcheck="false" hidden></textarea>
+      </div>
+
+      <footer class="detail-actions">
+        <span id="last-build-text" class="last-build"></span>
+        <div class="detail-actions-btns">
+          <button id="btn-grill" class="btn btn-grill" type="button">
+            <span data-icon="sparkles"></span>Grill Me
+            <span class="btn-sub">AI 追问完善意图</span>
+          </button>
+          <button id="btn-rebuild" class="btn btn-rebuild" type="button">
+            <span data-icon="hammer"></span>ReBuild
+            <span class="btn-sub">按意图重建代码</span>
+          </button>
+        </div>
+      </footer>
+    </div>
+  </main>
+
+  <!-- 右侧：概览视图（组织架构图） -->
+  <main id="view-overview" class="overview" aria-label="模块关系概览" hidden>
+    <div class="overview-toolbar">
+      <span class="overview-title"><span data-icon="graph"></span>模块组织架构</span>
+      <div class="legend" aria-label="图例">
+        <span class="legend-item"><span class="dot dot-root"></span>root</span>
+        <span class="legend-item"><span class="dot dot-logic"></span>逻辑模块</span>
+        <span class="legend-item"><span class="dot dot-ui"></span>UI 模块</span>
+        <span class="legend-item"><span class="line line-struct"></span>包含</span>
+        <span class="legend-item"><span class="line line-dep"></span>依赖（提供方 → 使用方）</span>
+      </div>
+      <div class="zoom-tools" role="group" aria-label="缩放控制">
+        <button id="btn-zoom-out" class="icon-btn" type="button" aria-label="缩小"><span data-icon="minus"></span></button>
+        <span id="zoom-label" class="zoom-label" aria-live="polite">100%</span>
+        <button id="btn-zoom-in" class="icon-btn" type="button" aria-label="放大"><span data-icon="plus"></span></button>
+        <button id="btn-zoom-fit" class="icon-btn" type="button" aria-label="适应画布" title="适应画布（0）"><span data-icon="maximize"></span></button>
+      </div>
+    </div>
+    <div id="canvas-wrap" class="canvas-wrap" tabindex="0" role="application"
+         aria-label="模块关系画布：拖拽平移，滚轮缩放，方向键平移，加减号缩放，0 适应画布，点击节点打开详情">
+      <svg id="canvas-svg" class="canvas-svg"></svg>
+      <p class="canvas-hint">拖拽平移 · 滚轮缩放 · 点击节点查看详情</p>
+    </div>
+  </main>
+</div>
+
+<!-- ══ 打开项目对话框 ══ -->
+<dialog id="dlg-open" class="dlg" aria-labelledby="dlg-open-title">
+  <div class="dlg-head">
+    <h2 id="dlg-open-title"><span data-icon="folder-open"></span>打开项目</h2>
+    <button class="icon-btn dlg-close" type="button" data-close aria-label="关闭"><span data-icon="x"></span></button>
+  </div>
+  <div class="dlg-body">
+    <p class="dlg-desc">选择一个项目文件夹。原型中「浏览文件夹」使用演示路径，正式版本将调用 Windows 文件夹选择器。</p>
+    <button id="btn-browse" class="browse-row" type="button">
+      <span data-icon="folder" data-icon-size="20"></span>
+      <span class="browse-text"><strong>浏览文件夹…</strong><small>选择任意文件夹，作为新项目打开</small></span>
+      <span data-icon="arrow-right"></span>
+    </button>
+    <div id="browse-input-row" class="browse-input-row" hidden>
+      <input id="browse-path-input" type="text" placeholder="D:\WORK\my-project" aria-label="项目文件夹路径">
+      <button id="btn-browse-ok" class="btn btn-primary btn-sm" type="button">打开</button>
+    </div>
+    <h3 class="dlg-subhead"><span data-icon="clock"></span>历史项目</h3>
+    <ul id="dlg-recent-list" class="recent-list"></ul>
+  </div>
+</dialog>
+
+<!-- ══ 设置对话框 ══ -->
+<dialog id="dlg-settings" class="dlg dlg-settings" aria-labelledby="dlg-settings-title">
+  <div class="dlg-head">
+    <h2 id="dlg-settings-title"><span data-icon="gear"></span>设置</h2>
+    <button class="icon-btn dlg-close" type="button" data-close aria-label="关闭"><span data-icon="x"></span></button>
+  </div>
+  <div class="dlg-body">
+    <h3 class="dlg-subhead dlg-subhead-first"><span data-icon="plug"></span>codex-cli 模型连接<span class="conn-status"><span class="pulse-dot" aria-hidden="true"></span>已连接（演示）</span></h3>
+    <dl class="conn-grid" id="conn-grid"></dl>
+    <h3 class="dlg-subhead"><span data-icon="sparkles"></span>Skills<span id="skills-count" class="skills-count"></span></h3>
+    <p class="dlg-desc">codex-cli 当前加载的全部 skills。关闭开关可禁用对应 skill，禁用状态保存在本机（演示存 LocalStorage）。</p>
+    <ul id="skills-list" class="skills-list"></ul>
+    <div class="dlg-foot">
+      <button class="btn btn-primary" type="button" data-close><span data-icon="check"></span>完成</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- ══ ReBuild 确认对话框 ══ -->
+<dialog id="dlg-rebuild" class="dlg" aria-labelledby="dlg-rebuild-title">
+  <div class="dlg-head">
+    <h2 id="dlg-rebuild-title"><span data-icon="hammer"></span>ReBuild 模块</h2>
+    <button class="icon-btn dlg-close" type="button" data-close aria-label="关闭"><span data-icon="x"></span></button>
+  </div>
+  <div class="dlg-body">
+    <div id="rebuild-confirm">
+      <p class="dlg-desc">将依据 <code id="rebuild-spec-path">AGENTS.md</code> 中的意图，让 AI 重新生成该模块的代码。</p>
+      <div class="rebuild-meta">
+        <div><span class="meta-label">模块</span><strong id="rebuild-module-name">—</strong></div>
+        <div><span class="meta-label">文件夹</span><code id="rebuild-module-path">—</code></div>
+        <div><span class="meta-label">依赖</span><span id="rebuild-module-deps">—</span></div>
+      </div>
+      <p class="warn-note"><span data-icon="alert"></span>模块文件夹内现有代码将被覆盖（演示不会真的写盘）。意图之外的手写改动会丢失。</p>
+      <div class="dlg-foot">
+        <button class="btn btn-ghost" type="button" data-close>取消</button>
+        <button id="btn-rebuild-start" class="btn btn-rebuild" type="button"><span data-icon="hammer"></span>开始重建</button>
+      </div>
+    </div>
+    <div id="rebuild-progress" hidden>
+      <ul id="rebuild-steps" class="build-steps"></ul>
+      <div class="progress-track" role="progressbar" aria-label="重建进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="rebuild-progressbar">
+        <div id="rebuild-progress-fill" class="progress-fill"></div>
+      </div>
+      <div class="dlg-foot">
+        <button id="btn-rebuild-done" class="btn btn-primary" type="button" hidden><span data-icon="check"></span>完成</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- ══ Grill Me 抽屉 ══ -->
+<div id="grill-overlay" class="drawer-overlay" hidden></div>
+<aside id="grill-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="grill-title" hidden>
+  <div class="drawer-head">
+    <h2 id="grill-title"><span data-icon="sparkles"></span>Grill Me</h2>
+    <span id="grill-module-label" class="drawer-sub">—</span>
+    <button id="btn-grill-close" class="icon-btn" type="button" aria-label="关闭 Grill Me"><span data-icon="x"></span></button>
+  </div>
+  <p class="drawer-desc">AI 会连续追问，把模块的输入、输出与边界钉死，最后生成新的 <code>AGENTS.md</code> 内容。</p>
+  <div id="grill-chat" class="chat" aria-live="polite"></div>
+  <div id="grill-quick" class="quick-replies" aria-label="快捷回答"></div>
+  <form id="grill-form" class="chat-input">
+    <input id="grill-input" type="text" placeholder="输入你的回答…" aria-label="回答 AI 的追问" autocomplete="off">
+    <button id="btn-grill-send" class="icon-btn icon-btn-accent" type="submit" aria-label="发送回答"><span data-icon="send"></span></button>
+  </form>
+  <div id="grill-result" class="grill-result" hidden>
+    <button id="btn-grill-apply" class="btn btn-grill btn-block" type="button">
+      <span data-icon="check"></span>写入 AGENTS.md 并查看
+    </button>
+  </div>
+</aside>
+
+<div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+<script src="icons.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
