@@ -122,6 +122,7 @@ impl OverviewView {
             ModuleKind::Root => tokens::sky(),
             ModuleKind::Logic => tokens::accent(),
             ModuleKind::Ui => tokens::violet(),
+            ModuleKind::Container => tokens::fg_muted(),
         }
     }
 
@@ -145,9 +146,10 @@ impl OverviewView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(legend_dot(tokens::sky(), "root"))
+                    .child(legend_dot(tokens::sky(), "根模块"))
                     .child(legend_dot(tokens::accent(), "逻辑模块"))
                     .child(legend_dot(tokens::violet(), "UI 模块"))
+                    .child(legend_dot(tokens::fg_muted(), "容器模块"))
                     .child(
                         div()
                             .text_size(px(11.))

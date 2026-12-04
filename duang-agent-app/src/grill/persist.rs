@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::data::{agents_md, store, BuildState};
+use crate::data::{agents_md, scan, store, BuildState, ModuleKind};
 
 /// 落盘结果：写入了哪些文件、commit 是否成功。
 #[derive(Debug, Clone, PartialEq)]
@@ -53,22 +53,31 @@ pub fn persist_intent(
             if let Some(name) = confirmed_name {
                 meta.name = Some(name.to_string());
             }
-            meta.build_state = BuildState::Outdated;
+            // 容器模块无代码、无重建任务，不置「待重建」。
+            if meta.kind != ModuleKind::Container {
+                meta.build_state = BuildState::Outdated;
+            }
         }
         None => {
             // 模块尚未入图（首次 grill）：补一条元数据。
+            let kind = if module_rel_path == "." {
+                ModuleKind::Root
+            } else if scan::is_container_spec(new_spec) {
+                ModuleKind::Container
+            } else {
+                ModuleKind::Logic
+            };
             duang.modules.push(crate::data::ModuleMeta {
                 id: module_id.to_string(),
                 name: confirmed_name.map(Into::into),
                 path: module_rel_path.to_string(),
-                kind: if module_rel_path == "." {
-                    crate::data::ModuleKind::Root
-                } else {
-                    crate::data::ModuleKind::Logic
-                },
-                is_container: false,
+                kind,
                 deps: vec![],
-                build_state: BuildState::Outdated,
+                build_state: if kind == ModuleKind::Container {
+                    BuildState::Never
+                } else {
+                    BuildState::Outdated
+                },
                 last_build: None,
             });
         }
@@ -174,7 +183,6 @@ mod tests {
             name: None,
             path: path.into(),
             kind: ModuleKind::Logic,
-            is_container: false,
             deps: vec![],
             build_state: BuildState::Fresh,
             last_build: None,
@@ -209,6 +217,24 @@ mod tests {
         persist_intent(&dir, "calc", "calc", "# 计算器", Some("计算器")).unwrap();
         let f = store::load(&dir).unwrap().unwrap();
         assert_eq!(f.module("calc").unwrap().name.as_deref(), Some("计算器"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persist_container_keeps_state_and_infers_kind() {
+        let dir = scratch("container");
+        std::fs::create_dir_all(dir.join("ui_shell")).unwrap();
+        // 首次 grill 容器：kind 推断为 Container，不置「待重建」。
+        persist_intent(&dir, "ui_shell", "ui_shell", "# ui_shell\n\n容器模块\n", Some("界面外壳")).unwrap();
+        let f = store::load(&dir).unwrap().unwrap();
+        let m = f.module("ui_shell").unwrap();
+        assert_eq!(m.kind, ModuleKind::Container);
+        assert_eq!(m.name.as_deref(), Some("界面外壳"));
+        assert_eq!(m.build_state, BuildState::Never);
+        // 已有容器再改意图：仍不置 Outdated。
+        persist_intent(&dir, "ui_shell", "ui_shell", "# ui_shell\n\n容器模块\n", None).unwrap();
+        let f = store::load(&dir).unwrap().unwrap();
+        assert_eq!(f.module("ui_shell").unwrap().build_state, BuildState::Never);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

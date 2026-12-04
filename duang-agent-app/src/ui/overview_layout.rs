@@ -167,7 +167,6 @@ mod tests {
             name: Some(format!("名称{id}")),
             path: path.into(),
             kind: ModuleKind::Logic,
-            is_container: false,
             deps: deps.iter().map(|s| s.to_string()).collect(),
             build_state: BuildState::Never,
             last_build: None,

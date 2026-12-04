@@ -93,7 +93,7 @@ fn walk(
         if let Some(spec) = agents_md::read_spec(&path)? {
             // id 冲突（同名文件夹）：保留先扫到的，跳过后者。
             if seen_ids.insert(name.clone()) {
-                let kind = infer_kind(&path, existing, &name);
+                let kind = infer_kind(&path, existing, &name, &spec);
                 found.push(merge_meta(existing, &name, &rel, kind, &spec));
             }
         }
@@ -103,16 +103,30 @@ fn walk(
     Ok(())
 }
 
-/// 已有记录保留 kind；新模块按 assets/ui 子目录推断 UI 模块，否则逻辑模块。
-fn infer_kind(path: &Path, existing: &DuangFile, id: &str) -> ModuleKind {
+/// 已有记录保留 kind；新模块：AGENTS.md 仅声明容器 → 容器模块，
+/// 有 assets/ui 子目录 → UI 模块，否则逻辑模块。
+fn infer_kind(path: &Path, existing: &DuangFile, id: &str, spec: &str) -> ModuleKind {
     if let Some(m) = existing.module(id) {
         return m.kind;
+    }
+    if is_container_spec(spec) {
+        return ModuleKind::Container;
     }
     if path.join("assets").is_dir() || path.join("ui").is_dir() {
         ModuleKind::Ui
     } else {
         ModuleKind::Logic
     }
+}
+
+/// AGENTS.md 去掉标题后正文只有「容器模块」一行（duang-develop skill 模板）。
+pub fn is_container_spec(spec: &str) -> bool {
+    let body: Vec<&str> = spec
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("# "))
+        .collect();
+    body == ["容器模块"]
 }
 
 /// 合并元数据：存在性/路径来自扫描，name/kind/deps/buildState 保留已有记录；
@@ -130,7 +144,6 @@ fn merge_meta(
             name: old.name.clone(),
             path: rel_path.to_string(),
             kind: old.kind,
-            is_container: old.is_container,
             deps: old.deps.clone(),
             build_state: old.build_state,
             last_build: old.last_build,
@@ -140,7 +153,6 @@ fn merge_meta(
             name: agents_md::extract_name(spec, id),
             path: rel_path.to_string(),
             kind,
-            is_container: false,
             deps: vec![],
             build_state: BuildState::Never,
             last_build: None,
@@ -233,6 +245,19 @@ mod tests {
         let f = scan_project(&dir).unwrap();
         assert_eq!(f.module("page_a").unwrap().kind, ModuleKind::Ui);
         assert_eq!(f.module("logic_b").unwrap().kind, ModuleKind::Logic);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scan_infers_container_kind_from_spec() {
+        let dir = scratch("container-kind");
+        write_spec(&dir.join("ui_shell"), "# ui_shell\n\n容器模块\n");
+        write_spec(&dir.join("ui_shell/login_page"), "# 登录页");
+        write_spec(&dir.join("normal"), "# 普通模块\n\n有开发任务的正文");
+        let f = scan_project(&dir).unwrap();
+        assert_eq!(f.module("ui_shell").unwrap().kind, ModuleKind::Container);
+        assert_eq!(f.module("login_page").unwrap().kind, ModuleKind::Logic);
+        assert_eq!(f.module("normal").unwrap().kind, ModuleKind::Logic);
         fs::remove_dir_all(&dir).unwrap();
     }
 

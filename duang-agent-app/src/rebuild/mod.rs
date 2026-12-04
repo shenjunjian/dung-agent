@@ -40,11 +40,7 @@ pub fn build_rebuild_prompt(
         path = module.path,
         id = module.id,
         name = module.display_name(),
-        kind = match module.kind {
-            crate::data::ModuleKind::Root => "根模块",
-            crate::data::ModuleKind::Logic => "逻辑模块",
-            crate::data::ModuleKind::Ui => "UI 模块",
-        },
+        kind = module.kind.label(),
     );
     if !upstreams.is_empty() {
         prompt.push_str("\n## 上游依赖契约（只可使用其 export 符号）\n");
@@ -92,7 +88,6 @@ mod tests {
             name: Some("HTTP 客户端".into()),
             path: "modules/http_kit".into(),
             kind: ModuleKind::Logic,
-            is_container: false,
             deps: vec!["config".into()],
             build_state: BuildState::Outdated,
             last_build: None,

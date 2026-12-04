@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// duang.json 的 schema 版本。
 pub const SCHEMA_VERSION: &str = "duang-agent/project@1";
 
-/// 模块类型（README.md：根模块、逻辑模块、UI 模块）。
+/// 模块类型（README.md：根模块、逻辑模块、UI 模块、容器模块）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ModuleKind {
@@ -16,6 +16,20 @@ pub enum ModuleKind {
     #[default]
     Logic,
     Ui,
+    /// 仅容纳子模块、自身不允许有直接代码的容器模块。
+    Container,
+}
+
+impl ModuleKind {
+    /// 界面显示的中文类型名。
+    pub fn label(self) -> &'static str {
+        match self {
+            ModuleKind::Root => "根模块",
+            ModuleKind::Logic => "逻辑模块",
+            ModuleKind::Ui => "UI 模块",
+            ModuleKind::Container => "容器模块",
+        }
+    }
 }
 
 /// 重建状态（ui1：never | outdated | fresh）。
@@ -45,9 +59,6 @@ pub struct ModuleMeta {
     pub path: String,
     #[serde(default)]
     pub kind: ModuleKind,
-    /// 仅容纳子模块、自身无开发任务的容器模块。
-    #[serde(default)]
-    pub is_container: bool,
     /// 本模块依赖的上游模块 id（使用方声明；箭头渲染为 提供方 → 使用方）。
     #[serde(default)]
     pub deps: Vec<String>,
@@ -164,7 +175,16 @@ mod tests {
         assert_eq!(m.id, "shop-demo");
         assert_eq!(m.kind, ModuleKind::Logic);
         assert_eq!(m.build_state, BuildState::Never);
-        assert!(!m.is_container);
+    }
+
+    #[test]
+    fn kind_labels_are_chinese() {
+        assert_eq!(ModuleKind::Root.label(), "根模块");
+        assert_eq!(ModuleKind::Logic.label(), "逻辑模块");
+        assert_eq!(ModuleKind::Ui.label(), "UI 模块");
+        assert_eq!(ModuleKind::Container.label(), "容器模块");
+        // 序列化仍是小写英文（落盘契约）。
+        assert_eq!(serde_json::to_string(&ModuleKind::Container).unwrap(), "\"container\"");
     }
 
     #[test]
@@ -174,7 +194,6 @@ mod tests {
             name: None,
             path: "modules/http_kit".into(),
             kind: ModuleKind::Logic,
-            is_container: false,
             deps: vec![],
             build_state: BuildState::Never,
             last_build: None,
@@ -193,7 +212,6 @@ mod tests {
             name: None,
             path: path.into(),
             kind: ModuleKind::Logic,
-            is_container: false,
             deps: vec![],
             build_state: BuildState::Never,
             last_build: None,
@@ -212,7 +230,6 @@ mod tests {
             name: Some("学习应用".into()),
             path: ".".into(),
             kind: ModuleKind::Root,
-            is_container: false,
             deps: vec![],
             build_state: BuildState::Fresh,
             last_build: Some(1_764_700_000_000),
@@ -222,7 +239,6 @@ mod tests {
             name: None,
             path: "modules/http_kit".into(),
             kind: ModuleKind::Logic,
-            is_container: false,
             deps: vec!["learn_app".into()],
             build_state: BuildState::Outdated,
             last_build: None,

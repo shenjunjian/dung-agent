@@ -1,7 +1,7 @@
 //! Grill Me：意图拷问的提示词模板与收敛结果落盘。
 //!
 //! 多轮对话由 codex 会话驱动（plan_phase_03/04 接线）；本模块提供：
-//! - 三类模块（root / logic / ui）的追问清单模板，均含「确认模块名称」；
+//! - 四类模块（root / logic / ui / container）的追问清单模板，均含「确认模块名称」；
 //! - 收敛后的落盘链：写 AGENTS.md → name 回写 duang.json → 仅意图文件 commit。
 
 pub mod persist;
@@ -24,6 +24,7 @@ pub fn build_grill_prompt(
         ModuleKind::Root => ROOT_CHECKLIST,
         ModuleKind::Logic => LOGIC_CHECKLIST,
         ModuleKind::Ui => UI_CHECKLIST,
+        ModuleKind::Container => CONTAINER_CHECKLIST,
     };
     let rules = skill_text.unwrap_or(checklist);
     let name_line = name.unwrap_or("（尚未确定，需要向用户确认）");
@@ -72,6 +73,12 @@ const UI_CHECKLIST: &str = "\
 - 交互与状态：关键交互流程、加载/空/错误状态。
 - UI 规范遵循：与根模块 UI 规范的一致性。";
 
+const CONTAINER_CHECKLIST: &str = "\
+- 确认模块名称：易读的显示名（可中文），用于模块树展示；与模块 id（文件夹名）区分。
+- 容器职责：本模块仅容纳子模块，自身不允许有直接代码。
+- 子模块规划：打算容纳哪些子模块、各自类型与职责边界（内容多时建议拆分）。
+- 收敛后的 AGENTS.md 只需一级标题（模块 id）加一行「容器模块」，不要写开发任务。";
+
 /// 从收敛输出中提取确认后的模块名称（`MODULE_NAME: xxx` 行）。
 pub fn extract_confirmed_name(output: &str) -> Option<String> {
     output.lines().rev().find_map(|line| {
@@ -104,7 +111,7 @@ mod tests {
 
     #[test]
     fn every_kind_asks_for_module_name() {
-        for kind in [ModuleKind::Root, ModuleKind::Logic, ModuleKind::Ui] {
+        for kind in [ModuleKind::Root, ModuleKind::Logic, ModuleKind::Ui, ModuleKind::Container] {
             let prompt = build_grill_prompt(kind, "learn_app", None, "# 旧意图", "做个学习应用", None);
             assert!(prompt.contains("确认模块名称"), "{kind:?} 缺少名称确认");
             assert!(prompt.contains("learn_app"));
@@ -125,6 +132,9 @@ mod tests {
         assert!(ui.contains("高保真"));
         assert!(ui.contains("ui-ux-pro-max"));
         assert!(ui.contains("assets"));
+        let container = build_grill_prompt(ModuleKind::Container, "m", None, "", "", None);
+        assert!(container.contains("不允许有直接代码"));
+        assert!(container.contains("容器模块"));
     }
 
     #[test]

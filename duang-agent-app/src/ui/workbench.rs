@@ -3,10 +3,13 @@
 //! 显示约定（用户补充需求）：
 //! - 模块树行显示 name（缺失回退 id），次级文字显示 id；
 //! - 详情面板标题显示 name，id 以徽章形式保留、点击复制；
-//! - 筛选框同时匹配 name 和 id，命中路径自动展开。
+//! - 筛选框同时匹配 name 和 id，命中路径自动展开；
+//! - 顶栏 brand：彩色 logo；标题打开项目前为 duang-agent，打开后为项目文件夹名；
+//! - 「打开项目」入口在最近项目菜单第一项，分隔线后为最近项目（最多 20 条）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -14,6 +17,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::text::markdown;
 use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
@@ -73,6 +77,8 @@ pub enum SpecMode {
 }
 
 /// ui1 顶栏 brand logo（内置 SVG，不依赖网络资源）。
+/// gpui 的 svg()/Icon 渲染为单色 alpha mask，彩色渐变需经 SvgRenderer
+/// 光栅化后用 img() 显示，见 Workbench::new 的 brand_image。
 const BRAND_SVG: &[u8] = include_bytes!("../../assets/brand.svg");
 
 /// 筛选规则：同时匹配 name 和 id（大小写不敏感）。
@@ -177,7 +183,10 @@ pub struct Workbench {
     pub editing_id: Option<String>,
     /// 未保存修改（ui1「未保存 ●」）。
     pub spec_dirty: bool,
-    pub recent_menu_open: bool,
+    /// 彩色 brand logo（启动时光栅化一次；失败回退单色 Icon）。
+    brand_image: Option<Arc<RenderImage>>,
+    /// 上次设置的窗口标题（避免每帧调平台 API）。
+    window_title: String,
     pub settings_dialog: Entity<SettingsDialog>,
     pub grill_drawer: Entity<GrillDrawer>,
     pub rebuild_dialog: Entity<RebuildDialog>,
@@ -277,6 +286,10 @@ impl Workbench {
         })
         .detach();
 
+        // 彩色 logo：SvgRenderer 光栅化为位图（svg() 元素只出单色剪影）。
+        // scale_factor 2.0（内部再乘平滑系数），128px 位图供 28px 显示。
+        let brand_image = cx.svg_renderer().render_single_frame(BRAND_SVG, 2.0).ok();
+
         let mut this = Self {
             duang: DuangFile::default(),
             project_root: None,
@@ -293,7 +306,8 @@ impl Workbench {
             spec_editor,
             editing_id: None,
             spec_dirty: false,
-            recent_menu_open: false,
+            brand_image,
+            window_title: String::new(),
             settings_dialog,
             grill_drawer,
             rebuild_dialog,
@@ -340,7 +354,6 @@ impl Workbench {
                 self.editing_id = None;
                 self.spec_dirty = false;
                 self.spec_mode = SpecMode::Preview;
-                self.recent_menu_open = false;
                 recent::touch(&mut self.recent, &root, now_ms());
                 if let Err(e) = recent::save(&self.recent) {
                     self.status_message = Some(format!("最近项目保存失败: {e}"));
@@ -411,13 +424,23 @@ impl Workbench {
         match agents_md::write_spec(&dir, &text) {
             Ok(()) => {
                 self.specs.insert(id.clone(), text);
-                if let Some(meta) = self.duang.module_mut(&id) {
+                let is_container = self
+                    .duang
+                    .module(&id)
+                    .map(|m| m.kind == ModuleKind::Container)
+                    .unwrap_or(false);
+                // 容器模块无代码，不存在「待重建」。
+                if !is_container && let Some(meta) = self.duang.module_mut(&id) {
                     meta.build_state = BuildState::Outdated;
                 }
                 if let Err(e) = store::save(&root, &self.duang) {
                     self.status_message = Some(format!("duang.json 写入失败: {e}"));
                 } else {
-                    self.status_message = Some("已保存 AGENTS.md（待重建）".to_string());
+                    self.status_message = Some(if is_container {
+                        "已保存 AGENTS.md".to_string()
+                    } else {
+                        "已保存 AGENTS.md（待重建）".to_string()
+                    });
                 }
                 self.spec_dirty = false;
             }
@@ -433,6 +456,12 @@ impl Workbench {
         let (Some(root), Some(m)) = (self.project_root.clone(), self.selected_module().cloned()) else {
             return;
         };
+        // 容器模块不允许有直接代码，无重建任务。
+        if m.kind == ModuleKind::Container {
+            self.status_message = Some("容器模块仅容纳子模块，无需重建".to_string());
+            cx.notify();
+            return;
+        }
         let root_spec = self
             .duang
             .modules
@@ -473,7 +502,18 @@ impl Workbench {
             .unwrap_or_else(|| "未打开项目".to_string());
         let path_for_copy = project_path.clone();
         let has_project = self.project_root.is_some();
+        // 打开项目前显示产品名，打开后显示项目文件夹名（窗口标题同步）。
+        let brand_title = self
+            .project_root
+            .as_ref()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "duang-agent".to_string());
         let recent_projects = self.recent.projects.clone();
+        let current_root = self.project_root.clone();
+        let brand_logo: AnyElement = match &self.brand_image {
+            Some(image) => img(image.clone()).size(px(28.)).into_any_element(),
+            None => Icon::default().data(BRAND_SVG).size(px(28.)).into_any_element(),
+        };
         h_flex()
             .h(px(52.))
             .flex_none()
@@ -487,34 +527,14 @@ impl Workbench {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Icon::default().data(BRAND_SVG).size(px(28.)))
+                    .child(brand_logo)
                     .child(
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(tokens::fg())
-                            .child("duang-agent"),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .ghost()
-                            .compact()
-                            .icon(Icon::new(IconName::Settings))
-                            .tooltip("设置：模型连接与 Skills")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_dialog.update(cx, |dlg, cx| dlg.show(cx));
-                            })),
+                            .child(brand_title),
                     ),
-            )
-            .child(
-                Button::new("open-project")
-                    .primary()
-                    .compact()
-                    .icon(Icon::new(IconName::FolderOpen))
-                    .label("打开项目")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_project_dialog(cx);
-                    })),
             )
             .child(
                 h_flex()
@@ -547,83 +567,150 @@ impl Workbench {
                     }),
             )
             .child(
-                div().relative().child(
-                    Button::new("recent-projects")
-                        .ghost()
-                        .compact()
-                        .icon(Icon::new(IconName::Clock))
-                        .label("最近项目")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.recent_menu_open = !this.recent_menu_open;
-                            cx.notify();
-                        })),
-                )
-                .when(self.recent_menu_open, |d| {
-                    let mut menu = v_flex()
-                        .absolute()
-                        .top(px(36.))
-                        .left_0()
-                        .w(px(320.))
-                        .rounded(px(9.))
-                        .bg(tokens::card())
-                        .border_1()
-                        .border_color(tokens::border())
-                        .p_1()
-                        .gap_0p5();
-                    if recent_projects.is_empty() {
-                        menu = menu.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_size(px(12.))
-                                .text_color(tokens::fg_faint())
-                                .child("暂无最近项目"),
-                        );
-                    }
-                    for (i, p) in recent_projects.iter().enumerate() {
-                        let open_path = PathBuf::from(&p.path);
-                        let remove_path = p.path.clone();
-                        menu = menu.child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("recent-open-{i}")))
-                                        .flex_1()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(tokens::muted()))
-                                        .text_size(px(12.))
-                                        .text_color(tokens::fg_muted())
-                                        .child(format!("{} · {}", p.title, p.path))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_project(open_path.clone(), cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("recent-remove-{i}")))
-                                        .ghost()
-                                        .compact()
-                                        .icon(Icon::new(IconName::X))
-                                        .tooltip("从最近项目移除")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            recent::remove(&mut this.recent, &remove_path);
-                                            let _ = recent::save(&this.recent);
-                                            cx.notify();
-                                        })),
-                                ),
-                        );
-                    }
-                    d.child(menu)
-                }),
+                // 最近项目：标准下拉菜单。第一项「打开项目」，分隔线后为
+                // 最近项目列表（recent::touch 已保证去重置顶、最多 20 条）。
+                Button::new("recent-projects")
+                    .ghost()
+                    .compact()
+                    .icon(Icon::new(IconName::Clock))
+                    .label("最近项目")
+                    .dropdown_menu({
+                        let weak_this = cx.entity().downgrade();
+                        let weak_open = weak_this.clone();
+                        move |mut menu, _window, menu_cx| {
+                            // 移除条目后关闭菜单：dropdown 的菜单实体有缓存，
+                            // 关闭后下次打开会用最新列表重建。
+                            let menu_weak = menu_cx.entity().downgrade();
+                            menu = menu.min_w(px(320.)).scrollable(true).item(
+                                PopupMenuItem::new("打开项目")
+                                    .icon(Icon::new(IconName::FolderOpen))
+                                    .on_click({
+                                        let weak_open = weak_open.clone();
+                                        move |_, _, cx| {
+                                            if let Some(handle) = weak_open.upgrade() {
+                                                handle.update(cx, |this, cx| {
+                                                    this.open_project_dialog(cx);
+                                                });
+                                            }
+                                        }
+                                    }),
+                            );
+                            if !recent_projects.is_empty() {
+                                menu = menu.separator();
+                            }
+                            for p in &recent_projects {
+                                let open_path = PathBuf::from(&p.path);
+                                let remove_path = p.path.clone();
+                                let is_current = current_root
+                                    .as_ref()
+                                    .is_some_and(|r| r.to_string_lossy() == p.path);
+                                let title = p.title.clone();
+                                let path_text = p.path.clone();
+                                let weak_this = weak_this.clone();
+                                let weak_open_item = weak_this.clone();
+                                let menu_weak = menu_weak.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::element(move |_, _| {
+                                        let remove_path = remove_path.clone();
+                                        let weak_this = weak_this.clone();
+                                        let menu_weak = menu_weak.clone();
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .when(is_current, |row| {
+                                                                row.child(
+                                                                    Icon::new(IconName::Check)
+                                                                        .size_3p5()
+                                                                        .text_color(
+                                                                            tokens::accent(),
+                                                                        ),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(tokens::fg())
+                                                                    .child(title.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(tokens::fg_faint())
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .whitespace_nowrap()
+                                                            .child(path_text.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "recent-remove-{}",
+                                                    remove_path
+                                                )))
+                                                .ghost()
+                                                .compact()
+                                                .icon(Icon::new(IconName::X))
+                                                .tooltip("从最近项目移除")
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(handle) = weak_this.upgrade() {
+                                                        handle.update(cx, |this, cx| {
+                                                            recent::remove(
+                                                                &mut this.recent,
+                                                                &remove_path,
+                                                            );
+                                                            let _ = recent::save(&this.recent);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                    if let Some(menu) = menu_weak.upgrade() {
+                                                        menu.update(cx, |_, cx| {
+                                                            cx.emit(DismissEvent);
+                                                        });
+                                                    }
+                                                }),
+                                            )
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(handle) = weak_open_item.upgrade() {
+                                            handle.update(cx, |this, cx| {
+                                                this.open_project(open_path.clone(), cx);
+                                            });
+                                        }
+                                    }),
+                                );
+                            }
+                            menu
+                        }
+                    }),
             )
             .child(div().flex_1())
             .child(
                 h_flex()
                     .gap_1()
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .compact()
+                            .label("设置")
+                            .tooltip("设置：模型连接与 Skills")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_dialog.update(cx, |dlg, cx| dlg.show(cx));
+                            })),
+                    )
                     .child(
                         Button::new("view-detail")
                             .compact()
@@ -691,9 +778,12 @@ impl Workbench {
                         let kind_icon = match meta.map(|m| m.kind) {
                             Some(ModuleKind::Root) => IconName::Folder,
                             Some(ModuleKind::Ui) => IconName::LayoutDashboard,
+                            Some(ModuleKind::Container) => IconName::Boxes,
                             _ => IconName::Box,
                         };
                         let state_mark = meta.map(|m| match m.build_state {
+                            // 容器无重建任务，不显示状态标记。
+                            _ if m.kind == ModuleKind::Container => ("", tokens::fg_faint()),
                             BuildState::Fresh => ("✓", tokens::accent()),
                             BuildState::Outdated => ("⚠", tokens::amber()),
                             BuildState::Never => ("", tokens::fg_faint()),
@@ -809,11 +899,8 @@ impl Workbench {
                 .into_any_element();
         };
 
-        let kind_label = match m.kind {
-            ModuleKind::Root => "root",
-            ModuleKind::Logic => "逻辑模块",
-            ModuleKind::Ui => "UI 模块",
-        };
+        let kind_label = m.kind.label();
+        let is_container = m.kind == ModuleKind::Container;
         let build_label = match m.build_state {
             BuildState::Fresh => ("已重建 ✓", tokens::accent()),
             BuildState::Outdated => ("待重建 ⚠", tokens::amber()),
@@ -828,31 +915,12 @@ impl Workbench {
         let mode = self.spec_mode;
         let dirty = self.spec_dirty;
 
-        // 面包屑：root / … / 当前模块（显示 name）。
-        let mut crumbs: Vec<String> = Vec::new();
-        let mut cur_path = Some(m.path.as_str());
-        while let Some(p) = cur_path {
-            if let Some(cm) = self.duang.modules.iter().find(|x| x.path == p) {
-                crumbs.push(cm.display_name().to_string());
-                cur_path = cm.parent_path();
-            } else {
-                break;
-            }
-        }
-        crumbs.reverse();
-
         v_flex()
             .flex_1()
             .h_full()
             .min_w_0()
             .gap_3()
             .p_4()
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(tokens::fg_faint())
-                    .child(crumbs.join(" / ")),
-            )
             .child(
                 // 标题 = name；id 徽章可点击复制。
                 h_flex()
@@ -886,12 +954,14 @@ impl Workbench {
                             .text_color(tokens::sky())
                             .child(kind_label),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(build_label.1)
-                            .child(build_label.0),
-                    )
+                    .when(!is_container, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(build_label.1)
+                                .child(build_label.0),
+                        )
+                    })
                     .child(div().flex_1())
                     .when(dirty, |row| {
                         row.child(
@@ -988,20 +1058,36 @@ impl Workbench {
                                 this.grill_drawer.update(cx, |drawer, cx| drawer.start(ctx, cx));
                             })),
                     )
-                    .child(
-                        Button::new("rebuild")
-                            .compact()
-                            .icon(Icon::new(IconName::Hammer))
-                            .label("ReBuild · 按意图重建代码")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_rebuild(cx))),
-                    ),
+                    .when(!is_container, |row| {
+                        row.child(
+                            Button::new("rebuild")
+                                .compact()
+                                .icon(Icon::new(IconName::Hammer))
+                                .label("ReBuild · 按意图重建代码")
+                                .on_click(cx.listener(|this, _, _, cx| this.open_rebuild(cx))),
+                        )
+                    }),
             )
             .into_any_element()
     }
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 窗口标题随项目切换：打开前产品名，打开后「项目名 · 模块意图工作台」。
+        let title = match &self.project_root {
+            Some(root) => format!(
+                "{} · 模块意图工作台",
+                root.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "duang-agent".to_string())
+            ),
+            None => "duang-agent · 模块意图工作台".to_string(),
+        };
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
         // 键盘导航/展开折叠会改变 TreeState 的选中，这里同步到详情面板。
         let tree_selected = self
             .tree_state
@@ -1058,7 +1144,6 @@ fn demo_duang() -> DuangFile {
             name: name.map(Into::into),
             path: path.into(),
             kind,
-            is_container: false,
             deps: vec![],
             build_state: state,
             last_build: None,

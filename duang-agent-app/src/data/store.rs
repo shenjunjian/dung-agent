@@ -13,11 +13,33 @@ pub fn duang_path(project_root: &Path) -> PathBuf {
 }
 
 /// 读取项目根的 duang.json；文件不存在返回 None（首次打开，待扫描生成）。
+///
+/// 兼容旧格式：`isContainer: true` 迁移为 `kind: "container"`（下次 save 落成新格式）。
 pub fn load(project_root: &Path) -> io::Result<Option<DuangFile>> {
     let path = duang_path(project_root);
     match fs::read_to_string(&path) {
         Ok(text) => {
-            let file = serde_json::from_str(&text).map_err(|e| {
+            let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} 解析失败: {e}", path.display()),
+                )
+            })?;
+            if let Some(modules) = value.get_mut("modules").and_then(|m| m.as_array_mut()) {
+                for m in modules {
+                    let was_container = m
+                        .get("isContainer")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if let Some(obj) = m.as_object_mut() {
+                        obj.remove("isContainer");
+                        if was_container {
+                            obj.insert("kind".into(), serde_json::Value::from("container"));
+                        }
+                    }
+                }
+            }
+            let file = serde_json::from_value(value).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("{} 解析失败: {e}", path.display()),
@@ -72,7 +94,6 @@ mod tests {
                 name: Some(format!("名称 {id}")),
                 path: id.into(),
                 kind: ModuleKind::Logic,
-                is_container: false,
                 deps: vec![],
                 build_state: BuildState::Never,
                 last_build: None,
@@ -93,6 +114,28 @@ mod tests {
         fs::write(duang_path(&dir), "{ not json").unwrap();
         let err = load(&dir).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_is_container_migrates_to_container_kind() {
+        let dir = scratch_dir("legacy-container");
+        fs::write(
+            duang_path(&dir),
+            r#"{"schemaVersion":"duang-agent/project@1","modules":[
+                {"id":"ui_shell","path":"ui_shell","kind":"logic","isContainer":true},
+                {"id":"http_kit","path":"http_kit","kind":"logic","isContainer":false}
+            ]}"#,
+        )
+        .unwrap();
+        let f = load(&dir).unwrap().unwrap();
+        assert_eq!(f.module("ui_shell").unwrap().kind, ModuleKind::Container);
+        assert_eq!(f.module("http_kit").unwrap().kind, ModuleKind::Logic);
+        // 再 save 后落盘为新格式：无 isContainer，kind 为 container。
+        save(&dir, &f).unwrap();
+        let text = fs::read_to_string(duang_path(&dir)).unwrap();
+        assert!(!text.contains("isContainer"));
+        assert!(text.contains("\"container\""));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
