@@ -31,6 +31,8 @@ pub struct GrillContext {
     pub module_path: String,
     pub kind: ModuleKind,
     pub current_spec: String,
+    /// Some(父模块路径) 表示新建草稿：id 为占位，需 Grill 确认后创建文件夹并入图。
+    pub new_parent_path: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +66,10 @@ pub struct GrillDrawer {
     pub open: bool,
     /// 用户在「是否立即进入开发」中点了立即开发：工作台消费后打开 ReBuild。
     pub rebuild_requested: Option<GrillContext>,
+    /// 草稿已转正（落盘成功）：(占位 id, 确认后的新 id)，工作台消费后切换选中并移除草稿。
+    pub finalized_draft: Option<(String, String)>,
+    /// 草稿会话被放弃（未落盘即关闭）：占位 id，工作台消费后移除草稿。
+    pub abandoned_draft: Option<String>,
     ctx: Option<GrillContext>,
     client: Option<CodexClient>,
     thread_id: Option<String>,
@@ -75,6 +81,8 @@ pub struct GrillDrawer {
     converged_output: String,
     final_spec: String,
     confirmed_name: Option<String>,
+    /// 新建草稿收敛后确认的模块 id（MODULE_ID 行）。
+    confirmed_id: Option<String>,
     commit_note: String,
     input: Entity<InputState>,
     /// codex 审批/询问请求（request_id, 显示文本）。
@@ -98,6 +106,8 @@ impl GrillDrawer {
         Self {
             open: false,
             rebuild_requested: None,
+            finalized_draft: None,
+            abandoned_draft: None,
             ctx: None,
             client: None,
             thread_id: None,
@@ -107,6 +117,7 @@ impl GrillDrawer {
             converged_output: String::new(),
             final_spec: String::new(),
             confirmed_name: None,
+            confirmed_id: None,
             commit_note: String::new(),
             input,
             pending_request: None,
@@ -145,8 +156,13 @@ impl GrillDrawer {
             &ctx.module_id,
             ctx.module_name.as_deref(),
             &ctx.current_spec,
-            "请开始拷问我的意图。先确认模块名称，再逐项追问。",
+            if ctx.new_parent_path.is_some() {
+                "这是一个新建的空白模块。请先确认模块 id（文件夹名）与模块名称，再逐项追问。"
+            } else {
+                "请开始拷问我的意图。先确认模块名称，再逐项追问。"
+            },
             None,
+            ctx.new_parent_path.as_deref(),
         );
         let weak = cx.weak_entity();
         let handle = client.run(move |c| async move {
@@ -208,11 +224,21 @@ impl GrillDrawer {
                     .map(|ix| self.messages[ix].text.clone())
                     .unwrap_or_default();
                 self.streaming_ix = None;
-                if let Some(name) = grill::extract_confirmed_name(&output) {
+                let is_draft = self.ctx.as_ref().is_some_and(|c| c.new_parent_path.is_some());
+                let confirmed_name = grill::extract_confirmed_name(&output);
+                let confirmed_id = if is_draft {
+                    grill::extract_confirmed_id(&output)
+                } else {
+                    None
+                };
+                // 草稿必须同时确认名称与合法 id 才算收敛。
+                let converged = confirmed_name.is_some() && (!is_draft || confirmed_id.is_some());
+                if converged {
                     // 收敛：提取新意图与名称，等待用户确认写入。
                     self.converged_output = output;
                     self.final_spec = grill::extract_final_spec(&self.converged_output);
-                    self.confirmed_name = Some(name);
+                    self.confirmed_name = confirmed_name;
+                    self.confirmed_id = confirmed_id;
                     self.phase = Phase::Converged;
                 } else if self.phase == Phase::WaitingAgent {
                     self.phase = Phase::WaitingUser;
@@ -318,16 +344,27 @@ impl GrillDrawer {
         cx.notify();
     }
 
-    /// 确认写入：落盘 + 仅意图文件 commit。
+    /// 确认写入：落盘 + 仅意图文件 commit。草稿走 persist_new_module（建文件夹 + 入图）。
     fn apply_result(&mut self, cx: &mut Context<Self>) {
         let Some(ctx) = self.ctx.clone() else { return };
-        match persist::persist_intent(
-            &ctx.project_root,
-            &ctx.module_path,
-            &ctx.module_id,
-            &self.final_spec,
-            self.confirmed_name.as_deref(),
-        ) {
+        let result = match (&ctx.new_parent_path, &self.confirmed_id) {
+            (Some(parent), Some(new_id)) => persist::persist_new_module(
+                &ctx.project_root,
+                parent,
+                new_id,
+                ctx.kind,
+                &self.final_spec,
+                self.confirmed_name.as_deref(),
+            ),
+            _ => persist::persist_intent(
+                &ctx.project_root,
+                &ctx.module_path,
+                &ctx.module_id,
+                &self.final_spec,
+                self.confirmed_name.as_deref(),
+            ),
+        };
+        match result {
             Ok(outcome) => {
                 self.commit_note = match outcome.commit {
                     Some(persist::CommitOutcome::Committed(hash)) => format!("意图已提交 commit {hash}"),
@@ -335,11 +372,27 @@ impl GrillDrawer {
                     Some(persist::CommitOutcome::Failed(e)) => format!("已写盘，但 commit 失败: {e}"),
                     None => "已写盘。项目不是 git 仓库，未提交（建议先 git init）".into(),
                 };
+                // 草稿转正：通知工作台移除占位节点并选中新模块。
+                if let Some(new_id) = self.confirmed_id.clone()
+                    && ctx.new_parent_path.is_some() {
+                        self.finalized_draft = Some((ctx.module_id.clone(), new_id.clone()));
+                        // 后续「立即开发」用真实 id/path。
+                        if let Some(c) = &mut self.ctx {
+                            c.module_id = new_id.clone();
+                            c.module_path = if ctx.new_parent_path.as_deref() == Some(".") {
+                                new_id.clone()
+                            } else {
+                                format!("{}/{new_id}", ctx.new_parent_path.clone().unwrap_or_default())
+                            };
+                            c.module_name = self.confirmed_name.clone();
+                            c.new_parent_path = None;
+                        }
+                    }
                 self.phase = Phase::Persisted;
+                let written_path = self.ctx.as_ref().map(|c| c.module_path.clone()).unwrap_or(ctx.module_path);
                 self.messages.push(ChatMsg {
                     role: Role::System,
-                    text: format!("✓ 已写入 {}/AGENTS.md，名称「{}」。{}",
-                        ctx.module_path,
+                    text: format!("✓ 已写入 {written_path}/AGENTS.md，名称「{}」。{}",
                         self.confirmed_name.as_deref().unwrap_or(&ctx.module_id),
                         self.commit_note),
                 });
@@ -361,9 +414,16 @@ impl GrillDrawer {
         self.converged_output.clear();
         self.final_spec.clear();
         self.confirmed_name = None;
+        self.confirmed_id = None;
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        // 草稿未落盘就关闭 = 放弃：通知工作台移除占位节点（不落盘、不改 duang.json）。
+        if self.phase != Phase::Persisted
+            && let Some(ctx) = &self.ctx
+            && ctx.new_parent_path.is_some() {
+                self.abandoned_draft = Some(ctx.module_id.clone());
+            }
         self.close_inner();
         self.open = false;
         cx.notify();
@@ -523,12 +583,22 @@ impl Render for GrillDrawer {
                     })
                     // 收敛：预览新意图 + 写入按钮。
                     .when(phase == Phase::Converged, |d| {
+                        let confirmed_id = self.confirmed_id.clone();
+                        let is_draft = self.ctx.as_ref().is_some_and(|c| c.new_parent_path.is_some());
                         d.child(
                             v_flex()
                                 .flex_none()
                                 .mx_3()
                                 .mb_2()
                                 .gap_2()
+                                .when_some(confirmed_id, |col, id| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(tokens::accent())
+                                            .child(format!("确认模块 id：{id}（将创建同名文件夹）")),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .max_h(px(200.))
@@ -544,7 +614,11 @@ impl Render for GrillDrawer {
                                         .primary()
                                         .compact()
                                         .icon(Icon::new(IconName::Check))
-                                        .label("写入 AGENTS.md 并提交意图")
+                                        .label(if is_draft {
+                                            "创建模块 · 写入 AGENTS.md 并提交意图"
+                                        } else {
+                                            "写入 AGENTS.md 并提交意图"
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| this.apply_result(cx))),
                                 ),
                         )

@@ -2,16 +2,19 @@
 //!
 //! 多轮对话由 codex 会话驱动（plan_phase_03/04 接线）；本模块提供：
 //! - 四类模块（root / logic / ui / container）的追问清单模板，均含「确认模块名称」；
+//! - 新建草稿模块的追问模板（额外确认模块 id，收敛输出 MODULE_ID 行）；
 //! - 收敛后的落盘链：写 AGENTS.md → name 回写 duang.json → 仅意图文件 commit。
 
 pub mod persist;
 
-use crate::data::ModuleKind;
+use crate::data::{is_valid_new_id, ModuleKind};
 
 /// 组装发给 codex 的 grill 提示词：追问规则 + 当前模块 AGENTS.md + 用户新对话。
 ///
 /// 收敛条件是「清单每个字段都有确定值」，而非轮数。
 /// 技能包（duang-develop-skill）整理完成后经 `skill_text` 注入替换内置模板。
+/// `new_parent` 为 Some 时表示新建草稿模块：id 尚未确定（`id` 只是占位），
+/// 需要向用户确认新 id，文件夹将创建在父路径下，收敛时额外输出 `MODULE_ID:` 行。
 pub fn build_grill_prompt(
     kind: ModuleKind,
     id: &str,
@@ -19,6 +22,7 @@ pub fn build_grill_prompt(
     current_spec: &str,
     user_message: &str,
     skill_text: Option<&str>,
+    new_parent: Option<&str>,
 ) -> String {
     let checklist = match kind {
         ModuleKind::Root => ROOT_CHECKLIST,
@@ -28,19 +32,65 @@ pub fn build_grill_prompt(
     };
     let rules = skill_text.unwrap_or(checklist);
     let name_line = name.unwrap_or("（尚未确定，需要向用户确认）");
+    let (module_section, id_checklist, converge_lines) = match new_parent {
+        Some(parent) => (
+            format!(
+                "- 模块 id：占位 `{id}`（尚未确定）。必须向用户确认新模块 id：仅小写英文字母与下划线（[a-z_]+），\n\
+                 id 严格等于文件夹名，不得与项目中既有模块重复。\n\
+                 - 父模块路径：`{parent}`（新模块文件夹将创建在该路径下；`.` 表示项目根）。确认后文件夹路径 = 父路径 + id。\n\
+                 - 模块名称（显示名）：{name_line}"
+            ),
+            "\n- 确认模块 id：仅小写英文字母与下划线（[a-z_]+），严格等于文件夹名，不得与既有模块重复。",
+            "`MODULE_NAME: <确认后的模块名称>`\n`MODULE_ID: <确认后的模块 id>`",
+        ),
+        None => (
+            format!(
+                "- 模块 id：`{id}`（严格等于文件夹名）\n\
+                 - 模块名称（显示名）：{name_line}"
+            ),
+            "",
+            "`MODULE_NAME: <确认后的模块名称>`",
+        ),
+    };
     format!(
         "你是 duang-agent 的意图拷问助手（Grill Me）。目标：通过多轮追问把模块意图钉死，\n\
          直到追问清单中每个字段都有确定值。一次只问最关键的 1-2 个问题，不要替用户假设答案。\n\n\
-         ## 当前模块\n\
-         - 模块 id：`{id}`（严格等于文件夹名）\n\
-         - 模块名称（显示名）：{name_line}\n\n\
-         ## 追问清单\n{rules}\n\n\
+         ## 当前模块\n{module_section}\n\n\
+         ## 追问清单{id_checklist}\n{rules}\n\n\
          ## 当前 AGENTS.md\n```markdown\n{current_spec}\n```\n\n\
          ## 用户的新对话\n{user_message}\n\n\
          ## 收敛后输出\n\
          当清单全部字段确定后，输出完整的新 AGENTS.md（Markdown），并在末尾单独一行输出\n\
-         `MODULE_NAME: <确认后的模块名称>`。模块名称必须是易读的显示名（可中文），与 id 区分。\n"
+         {converge_lines}。模块名称必须是易读的显示名（可中文），与 id 区分。\n"
     )
+}
+
+/// 新建草稿模块的空白意图模板（仅内存展示，落盘前不写文件）。
+/// 骨架遵循 duang-develop skill 的 AGENTS.md 格式，内容待 Grill 补全。
+pub fn blank_spec(kind: ModuleKind, id: &str) -> String {
+    match kind {
+        ModuleKind::Container => format!("# {id}\n\n容器模块\n\n## 其它\n\n（待 Grill Me 补全）\n"),
+        ModuleKind::Ui => format!(
+            "# {id}\n\n## 模块目标\n\n（待 Grill Me 补全）\n\n\
+             ## 模块高保真（如果有的话）\n\n\
+             ## 静态HTML示例（如果有的话）\n\n\
+             ## 依赖模块的说明\n\n\
+             ## 界面绑定对象和绑定函数的说明\n\n\
+             ## 其它\n"
+        ),
+        ModuleKind::Root => format!(
+            "# {id}\n\n## 项目目标\n\n（待 Grill Me 补全）\n\n\
+             ## 架构与框架\n\n## 交付产物与启动\n\n## 约束\n\n\
+             ## 架构决策记录（ADR）\n\n## 术语表\n\n## 其它\n"
+        ),
+        ModuleKind::Logic => format!(
+            "# {id}\n\n## 模块目标\n\n（待 Grill Me 补全）\n\n\
+             ## 模块的数据结构和算法说明\n\n\
+             ## 导出对象和导出函数的声明\n\n\
+             ## 依赖模块的说明\n\n\
+             ## 其它\n"
+        ),
+    }
 }
 
 const ROOT_CHECKLIST: &str = "\
@@ -81,14 +131,24 @@ const CONTAINER_CHECKLIST: &str = "\
 
 /// 从收敛输出中提取确认后的模块名称（`MODULE_NAME: xxx` 行）。
 pub fn extract_confirmed_name(output: &str) -> Option<String> {
+    extract_marker(output, "MODULE_NAME:")
+}
+
+/// 从收敛输出中提取确认后的新模块 id（`MODULE_ID: xxx` 行，仅新建草稿）。
+/// 非法 id（含大写、数字、连字符等）视为未确认，返回 None。
+pub fn extract_confirmed_id(output: &str) -> Option<String> {
+    extract_marker(output, "MODULE_ID:").filter(|id| is_valid_new_id(id))
+}
+
+fn extract_marker(output: &str, marker: &str) -> Option<String> {
     output.lines().rev().find_map(|line| {
-        let name = line.trim().strip_prefix("MODULE_NAME:")?.trim();
-        (!name.is_empty()).then(|| name.to_string())
+        let value = line.trim().strip_prefix(marker)?.trim();
+        (!value.is_empty()).then(|| value.to_string())
     })
 }
 
 /// 从收敛输出中提取新 AGENTS.md 正文：
-/// 优先取 ```markdown 围栏代码块；否则取全文去掉 MODULE_NAME 行。
+/// 优先取 ```markdown 围栏代码块；否则取全文去掉 MODULE_NAME / MODULE_ID 标记行。
 pub fn extract_final_spec(output: &str) -> String {
     if let Some(start) = output.find("```markdown") {
         let body_start = start + "```markdown".len();
@@ -98,7 +158,10 @@ pub fn extract_final_spec(output: &str) -> String {
     }
     output
         .lines()
-        .filter(|l| !l.trim_start().starts_with("MODULE_NAME:"))
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("MODULE_NAME:") && !t.starts_with("MODULE_ID:")
+        })
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
@@ -112,27 +175,29 @@ mod tests {
     #[test]
     fn every_kind_asks_for_module_name() {
         for kind in [ModuleKind::Root, ModuleKind::Logic, ModuleKind::Ui, ModuleKind::Container] {
-            let prompt = build_grill_prompt(kind, "learn_app", None, "# 旧意图", "做个学习应用", None);
+            let prompt = build_grill_prompt(kind, "learn_app", None, "# 旧意图", "做个学习应用", None, None);
             assert!(prompt.contains("确认模块名称"), "{kind:?} 缺少名称确认");
             assert!(prompt.contains("learn_app"));
             assert!(prompt.contains("做个学习应用"));
             assert!(prompt.contains("MODULE_NAME:"));
+            // 既有模块不要求确认 id，也不输出 MODULE_ID。
+            assert!(!prompt.contains("MODULE_ID:"));
         }
     }
 
     #[test]
     fn kind_specific_fields_present() {
-        let root = build_grill_prompt(ModuleKind::Root, "p", None, "", "", None);
+        let root = build_grill_prompt(ModuleKind::Root, "p", None, "", "", None, None);
         assert!(root.contains("架构决策记录"));
         assert!(root.contains("术语表"));
-        let logic = build_grill_prompt(ModuleKind::Logic, "m", None, "", "", None);
+        let logic = build_grill_prompt(ModuleKind::Logic, "m", None, "", "", None, None);
         assert!(logic.contains("export"));
         assert!(logic.contains("内部数据结构"));
-        let ui = build_grill_prompt(ModuleKind::Ui, "m", None, "", "", None);
+        let ui = build_grill_prompt(ModuleKind::Ui, "m", None, "", "", None, None);
         assert!(ui.contains("高保真"));
         assert!(ui.contains("ui-ux-pro-max"));
         assert!(ui.contains("assets"));
-        let container = build_grill_prompt(ModuleKind::Container, "m", None, "", "", None);
+        let container = build_grill_prompt(ModuleKind::Container, "m", None, "", "", None, None);
         assert!(container.contains("不允许有直接代码"));
         assert!(container.contains("容器模块"));
     }
@@ -140,11 +205,28 @@ mod tests {
     #[test]
     fn skill_text_replaces_builtin_checklist() {
         let prompt = build_grill_prompt(
-            ModuleKind::Logic, "m", Some("名称"), "", "", Some("自定义技能包规则"),
+            ModuleKind::Logic, "m", Some("名称"), "", "", Some("自定义技能包规则"), None,
         );
         assert!(prompt.contains("自定义技能包规则"));
         assert!(!prompt.contains("内部数据结构"));
         assert!(prompt.contains("名称"));
+    }
+
+    #[test]
+    fn draft_prompt_asks_for_id_and_outputs_module_id() {
+        let prompt = build_grill_prompt(
+            ModuleKind::Logic, "new_logic_1", None, "", "新建模块", None, Some("ui_shell"),
+        );
+        assert!(prompt.contains("确认模块 id"));
+        assert!(prompt.contains("[a-z_]+"));
+        assert!(prompt.contains("ui_shell"));
+        assert!(prompt.contains("MODULE_ID:"));
+        assert!(prompt.contains("MODULE_NAME:"));
+        // 根下新建：父路径为 "."。
+        let at_root = build_grill_prompt(
+            ModuleKind::Container, "new_container_1", None, "", "", None, Some("."),
+        );
+        assert!(at_root.contains("`.` 表示项目根"));
     }
 
     #[test]
@@ -158,6 +240,19 @@ mod tests {
     }
 
     #[test]
+    fn extract_id_validates_new_id_rules() {
+        assert_eq!(
+            extract_confirmed_id("正文\nMODULE_ID: learn_kit\nMODULE_NAME: 学习套件").as_deref(),
+            Some("learn_kit")
+        );
+        // 非法 id 视为未确认。
+        assert_eq!(extract_confirmed_id("MODULE_ID: Learn-Kit"), None);
+        assert_eq!(extract_confirmed_id("MODULE_ID: a1"), None);
+        assert_eq!(extract_confirmed_id("MODULE_ID:  "), None);
+        assert_eq!(extract_confirmed_id("没有 id 行"), None);
+    }
+
+    #[test]
     fn extract_spec_prefers_markdown_fence() {
         let out = "说明文字\n```markdown\n# 新意图\n正文\n```\nMODULE_NAME: 名称";
         assert_eq!(extract_final_spec(out), "# 新意图\n正文");
@@ -167,5 +262,22 @@ mod tests {
     fn extract_spec_falls_back_to_full_text_minus_name_line() {
         let out = "# 新意图\n正文\nMODULE_NAME: 名称";
         assert_eq!(extract_final_spec(out), "# 新意图\n正文");
+        // 草稿收敛：MODULE_ID 标记行同样不进正文。
+        let draft = "# 新意图\n正文\nMODULE_NAME: 名称\nMODULE_ID: new_mod";
+        assert_eq!(extract_final_spec(draft), "# 新意图\n正文");
+    }
+
+    #[test]
+    fn blank_spec_matches_kind_skeleton() {
+        let container = blank_spec(ModuleKind::Container, "new_container_1");
+        assert!(container.starts_with("# new_container_1"));
+        assert!(crate::data::scan::is_container_spec(&container.split("## 其它").next().unwrap()));
+        let logic = blank_spec(ModuleKind::Logic, "new_logic_1");
+        assert!(logic.contains("## 导出对象和导出函数的声明"));
+        let ui = blank_spec(ModuleKind::Ui, "new_ui_1");
+        assert!(ui.contains("## 界面绑定对象和绑定函数的说明"));
+        assert!(ui.contains("## 模块高保真"));
+        let root = blank_spec(ModuleKind::Root, "new_root");
+        assert!(root.contains("## 架构决策记录（ADR）"));
     }
 }

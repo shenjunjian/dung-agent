@@ -16,4 +16,4 @@ pub mod scan;
 pub mod settings;
 pub mod store;
 
-pub use model::{BuildState, DuangFile, ModuleKind, ModuleMeta, Viewport};
+pub use model::{is_valid_new_id, BuildState, DuangFile, ModuleKind, ModuleMeta, Viewport};

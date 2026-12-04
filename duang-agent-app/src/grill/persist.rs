@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::data::{agents_md, scan, store, BuildState, ModuleKind};
+use crate::data::{agents_md, is_valid_new_id, scan, store, BuildState, ModuleKind};
 
 /// 落盘结果：写入了哪些文件、commit 是否成功。
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +88,69 @@ pub fn persist_intent(
     let duang_path = store::duang_path(project_root);
     let commit = commit_intent_files(project_root, &[&spec_path, &duang_path])?;
     Ok(PersistOutcome { spec_path, duang_path, commit })
+}
+
+/// 新建草稿模块的转正落盘：校验 id → 创建模块文件夹 → 入图 duang.json →
+/// 走 persist_intent 的既有落盘链（写 AGENTS.md + 仅意图文件 commit）。
+///
+/// - `parent_rel_path`：父模块路径（`.` 表示项目根），必须已存在于磁盘；
+/// - `new_id`：Grill 确认的模块 id，严格校验 [a-z_]+，且不得与既有模块/文件夹冲突；
+/// - `kind`：新建时用户选定的模块类型（logic / ui / container），不做推断。
+pub fn persist_new_module(
+    project_root: &Path,
+    parent_rel_path: &str,
+    new_id: &str,
+    kind: ModuleKind,
+    new_spec: &str,
+    confirmed_name: Option<&str>,
+) -> io::Result<PersistOutcome> {
+    if !is_valid_new_id(new_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("模块 id「{new_id}」不合法：仅允许小写英文字母与下划线"),
+        ));
+    }
+    if kind == ModuleKind::Root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "根模块由项目文件夹决定，不能新建",
+        ));
+    }
+    let rel_path = if parent_rel_path == "." {
+        new_id.to_string()
+    } else {
+        format!("{parent_rel_path}/{new_id}")
+    };
+    let dir = project_root.join(&rel_path);
+    if dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("文件夹 {rel_path} 已存在，请换一个模块 id"),
+        ));
+    }
+    let mut duang = store::load(project_root)?.unwrap_or_default();
+    if duang.module(new_id).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("模块 id「{new_id}」已被占用，请换一个"),
+        ));
+    }
+    std::fs::create_dir_all(&dir)?;
+    duang.modules.push(crate::data::ModuleMeta {
+        id: new_id.to_string(),
+        name: confirmed_name.map(Into::into),
+        path: rel_path.clone(),
+        kind,
+        deps: vec![],
+        build_state: if kind == ModuleKind::Container {
+            BuildState::Never
+        } else {
+            BuildState::Outdated
+        },
+        last_build: None,
+    });
+    store::save(project_root, &duang)?;
+    persist_intent(project_root, &rel_path, new_id, new_spec, confirmed_name)
 }
 
 /// 仅提交列出的意图文件。非 git 仓库返回 None。
@@ -235,6 +298,60 @@ mod tests {
         persist_intent(&dir, "ui_shell", "ui_shell", "# ui_shell\n\n容器模块\n", None).unwrap();
         let f = store::load(&dir).unwrap().unwrap();
         assert_eq!(f.module("ui_shell").unwrap().build_state, BuildState::Never);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persist_new_module_creates_folder_meta_and_spec() {
+        let dir = scratch("new-module-full");
+        // 父模块（容器）已在磁盘上。
+        std::fs::create_dir_all(dir.join("ui_shell")).unwrap();
+        let out = persist_new_module(
+            &dir, "ui_shell", "login_page", ModuleKind::Ui, "# login_page\n\n界面意图", Some("登录页"),
+        )
+        .unwrap();
+        assert!(dir.join("ui_shell/login_page/AGENTS.md").exists());
+        let f = store::load(&dir).unwrap().unwrap();
+        let m = f.module("login_page").unwrap();
+        assert_eq!(m.path, "ui_shell/login_page");
+        assert_eq!(m.kind, ModuleKind::Ui);
+        assert_eq!(m.name.as_deref(), Some("登录页"));
+        assert_eq!(m.build_state, BuildState::Outdated);
+        assert_eq!(out.commit, None);
+        // 根下新建（父路径 "."）：容器不置「待重建」。
+        persist_new_module(
+            &dir, ".", "core_kit", ModuleKind::Container, "# core_kit\n\n容器模块\n", None,
+        )
+        .unwrap();
+        let f = store::load(&dir).unwrap().unwrap();
+        let m = f.module("core_kit").unwrap();
+        assert_eq!(m.path, "core_kit");
+        assert_eq!(m.kind, ModuleKind::Container);
+        assert_eq!(m.build_state, BuildState::Never);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persist_new_module_rejects_invalid_or_conflicting_id() {
+        let dir = scratch("new-module-conflict");
+        seed_module(&dir, "http_kit", "http_kit");
+        // 非法 id。
+        let err = persist_new_module(&dir, ".", "Bad-Id", ModuleKind::Logic, "# x", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // 与既有模块 id 冲突。
+        let err = persist_new_module(&dir, ".", "http_kit", ModuleKind::Logic, "# x", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        // 与磁盘文件夹冲突（文件夹无 AGENTS.md，不在 duang.json 中）。
+        std::fs::create_dir_all(dir.join("plain_dir")).unwrap();
+        let err = persist_new_module(&dir, ".", "plain_dir", ModuleKind::Logic, "# x", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        // 根模块不能新建。
+        let err = persist_new_module(&dir, ".", "new_root", ModuleKind::Root, "# x", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

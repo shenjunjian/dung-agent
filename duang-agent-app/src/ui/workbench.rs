@@ -8,6 +8,7 @@
 //! - 「打开项目」入口在最近项目菜单第一项，分隔线后为最近项目（最多 20 条）。
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +26,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::data::{agents_md, recent, scan, store, BuildState, DuangFile, ModuleKind, ModuleMeta};
+use crate::grill;
+use crate::ui::delete_dialog::{DeleteConfirmed, DeleteDialog};
 use crate::ui::grill_drawer::{GrillContext, GrillDrawer};
 use crate::ui::overview::{OverviewEvent, OverviewView};
 use crate::ui::rebuild_dialog::{RebuildContext, RebuildDialog};
@@ -163,6 +166,9 @@ pub fn build_tree_items(
 /// 当前用演示数据驱动界面，保证 name/id 显示约定可验证。
 pub struct Workbench {
     pub duang: DuangFile,
+    /// 新建模块草稿：仅内存占位（不建文件夹、不写 duang.json），
+    /// Grill Me 确认 id 并落盘后转正移除。
+    pub drafts: Vec<ModuleMeta>,
     /// 当前打开的项目根；None 显示空状态。
     pub project_root: Option<PathBuf>,
     /// 模块 id → AGENTS.md 文本（打开项目时载入，保存时更新）。
@@ -171,6 +177,8 @@ pub struct Workbench {
     /// 最近一次操作的状态/错误提示。
     pub status_message: Option<String>,
     pub module_ix: HashMap<String, usize>,
+    /// 树渲染用的合并列表：已落盘模块 + 内存草稿（module_ix 指向这里）。
+    pub tree_modules: Vec<ModuleMeta>,
     pub tree_state: Entity<TreeState>,
     pub filter_input: Entity<InputState>,
     pub filter_query: String,
@@ -190,6 +198,7 @@ pub struct Workbench {
     pub settings_dialog: Entity<SettingsDialog>,
     pub grill_drawer: Entity<GrillDrawer>,
     pub rebuild_dialog: Entity<RebuildDialog>,
+    pub delete_dialog: Entity<DeleteDialog>,
     pub overview: Entity<OverviewView>,
     focus_handle: FocusHandle,
 }
@@ -227,6 +236,20 @@ impl Workbench {
         cx.observe(&settings_dialog, |_, _, cx| cx.notify()).detach();
         let grill_drawer = cx.new(|cx| GrillDrawer::new(window, cx));
         cx.observe(&grill_drawer, |this, drawer, cx| {
+            // 草稿转正：移除占位节点，选中新模块（随后重扫会载入真实元数据）。
+            if let Some((placeholder_id, new_id)) = drawer.update(cx, |d, _| d.finalized_draft.take()) {
+                this.drafts.retain(|m| m.id != placeholder_id);
+                this.specs.remove(&placeholder_id);
+                this.selected_id = Some(new_id);
+            }
+            // 草稿被放弃（未落盘即关闭 Grill）：移除占位节点，不碰磁盘。
+            if let Some(placeholder_id) = drawer.update(cx, |d, _| d.abandoned_draft.take()) {
+                this.drafts.retain(|m| m.id != placeholder_id);
+                this.specs.remove(&placeholder_id);
+                if this.selected_id.as_deref() == Some(placeholder_id.as_str()) {
+                    this.selected_id = None;
+                }
+            }
             // 抽屉落盘后刷新详情缓存与状态徽章。
             if let Some(root) = this.project_root.clone()
                 && let Ok(duang) = scan::scan_project(&root) {
@@ -267,6 +290,11 @@ impl Workbench {
             cx.notify();
         })
         .detach();
+        let delete_dialog = cx.new(DeleteDialog::new);
+        cx.subscribe(&delete_dialog, |this, _dlg, ev: &DeleteConfirmed, cx| {
+            this.delete_module(&ev.0, cx);
+        })
+        .detach();
         let overview = cx.new(OverviewView::new);
         cx.subscribe(&overview, |this, _ov, ev: &OverviewEvent, cx| {
             match ev {
@@ -292,11 +320,13 @@ impl Workbench {
 
         let mut this = Self {
             duang: DuangFile::default(),
+            drafts: Vec::new(),
             project_root: None,
             specs: HashMap::new(),
             recent: recent::load(),
             status_message: None,
             module_ix: HashMap::new(),
+            tree_modules: Vec::new(),
             tree_state,
             filter_input,
             filter_query: String::new(),
@@ -311,6 +341,7 @@ impl Workbench {
             settings_dialog,
             grill_drawer,
             rebuild_dialog,
+            delete_dialog,
             overview,
             focus_handle: cx.focus_handle(),
         };
@@ -349,6 +380,7 @@ impl Workbench {
                 }
                 self.duang = duang;
                 self.specs = specs;
+                self.drafts.clear();
                 self.project_root = Some(root.clone());
                 self.selected_id = None;
                 self.editing_id = None;
@@ -371,8 +403,12 @@ impl Workbench {
     }
 
     fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
-        let (roots, index) = build_tree_items(&self.duang.modules, &self.filter_query);
+        // 树数据 = 已落盘模块 + 内存草稿（草稿不落盘，转正/放弃后移除）。
+        let mut merged = self.duang.modules.clone();
+        merged.extend(self.drafts.iter().cloned());
+        let (roots, index) = build_tree_items(&merged, &self.filter_query);
         self.module_ix = index;
+        self.tree_modules = merged;
         self.tree_state.update(cx, |state, cx| {
             state.set_items(roots, cx);
             if let Some(id) = &self.selected_id {
@@ -380,6 +416,8 @@ impl Workbench {
                 if let Some(ix) = state.index_of(&item_id) {
                     state.set_selected_index(Some(ix), cx);
                 }
+            } else {
+                state.set_selected_index(None, cx);
             }
         });
         cx.notify();
@@ -389,7 +427,138 @@ impl Workbench {
         self.selected_id
             .as_ref()
             .and_then(|id| self.module_ix.get(id))
-            .map(|&i| &self.duang.modules[i])
+            .map(|&i| &self.tree_modules[i])
+    }
+
+    fn is_draft(&self, id: &str) -> bool {
+        self.drafts.iter().any(|m| m.id == id)
+    }
+
+    /// 是否有子模块（path 层级决定嵌套）。
+    fn has_children(&self, m: &ModuleMeta) -> bool {
+        self.duang.modules.iter().any(|x| x.parent_path() == Some(m.path.as_str()))
+            || self.drafts.iter().any(|x| x.parent_path() == Some(m.path.as_str()))
+    }
+
+    /// 删除规则：根模块不可删；叶子模块可删；容器模块无子模块时可删。
+    fn can_delete(&self, m: &ModuleMeta) -> bool {
+        m.kind != ModuleKind::Root && !self.has_children(m)
+    }
+
+    /// 右键「新建 xx 模块」：生成内存草稿（占位 id + 空白意图），
+    /// 不建文件夹、不写 duang.json；Grill Me 确认后才落盘。
+    fn create_draft(&mut self, parent_id: &str, kind: ModuleKind, cx: &mut Context<Self>) {
+        let Some(parent) = self
+            .module_ix
+            .get(parent_id)
+            .map(|&i| self.tree_modules[i].clone())
+        else {
+            return;
+        };
+        let kind_slug = match kind {
+            ModuleKind::Container => "container",
+            ModuleKind::Ui => "ui",
+            _ => "logic",
+        };
+        // 占位 id：new_<kind>_<n>，避开既有模块、草稿与磁盘文件夹。
+        let mut n = 1;
+        let id = loop {
+            let candidate = format!("new_{kind_slug}_{n}");
+            let path = if parent.path == "." {
+                candidate.clone()
+            } else {
+                format!("{}/{candidate}", parent.path)
+            };
+            let taken = self.duang.module(&candidate).is_some()
+                || self.drafts.iter().any(|m| m.id == candidate)
+                || self
+                    .project_root
+                    .as_ref()
+                    .is_some_and(|root| module_dir(root, &path).exists());
+            if !taken {
+                break candidate;
+            }
+            n += 1;
+        };
+        let path = if parent.path == "." {
+            id.clone()
+        } else {
+            format!("{}/{id}", parent.path)
+        };
+        let draft = ModuleMeta {
+            id: id.clone(),
+            name: Some(format!("新{}", kind.label())),
+            path,
+            kind,
+            deps: vec![],
+            build_state: BuildState::Never,
+            last_build: None,
+        };
+        self.specs.insert(id.clone(), grill::blank_spec(kind, &id));
+        self.drafts.push(draft);
+        self.selected_id = Some(id);
+        self.spec_mode = SpecMode::Preview;
+        self.editing_id = None;
+        self.spec_dirty = false;
+        self.view = ViewMode::Detail;
+        self.status_message =
+            Some("已创建草稿模块（未写入磁盘）。点击 Grill Me 确认名称与 id 后才会创建文件夹并更新 duang.json。".to_string());
+        self.rebuild_tree(cx);
+    }
+
+    /// 执行删除（确认弹窗之后）：草稿仅移除占位；真实模块删文件夹 + 重扫同步 duang.json。
+    fn delete_module(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.is_draft(id) {
+            self.drafts.retain(|m| m.id != id);
+            self.specs.remove(id);
+            if self.selected_id.as_deref() == Some(id) {
+                self.selected_id = None;
+            }
+            self.status_message = Some("已移除草稿模块（未写入磁盘）".to_string());
+            self.rebuild_tree(cx);
+            return;
+        }
+        let (Some(root), Some(m)) = (
+            self.project_root.clone(),
+            self.duang.module(id).cloned(),
+        ) else {
+            return;
+        };
+        // 双保险：菜单已隐藏不可删项，这里再校验一次。
+        if !self.can_delete(&m) {
+            self.status_message = Some("该模块不可删除：根模块或仍包含子模块".to_string());
+            cx.notify();
+            return;
+        }
+        let dir = module_dir(&root, &m.path);
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            self.status_message = Some(format!("删除文件夹失败: {e}"));
+            cx.notify();
+            return;
+        }
+        // 重扫：模块移除 + 悬空 deps 清理，然后落盘 duang.json。
+        match scan::scan_project(&root) {
+            Ok(duang) => {
+                if let Err(e) = store::save(&root, &duang) {
+                    self.status_message = Some(format!("duang.json 写入失败: {e}"));
+                } else {
+                    self.status_message = Some(format!("已删除模块「{}」及其文件夹", m.display_name()));
+                }
+                self.duang = duang;
+                self.specs.remove(id);
+                if self.selected_id.as_deref() == Some(id) {
+                    self.selected_id = None;
+                    self.editing_id = None;
+                    self.spec_dirty = false;
+                }
+                self.rebuild_tree(cx);
+                self.sync_overview(cx);
+            }
+            Err(e) => {
+                self.status_message = Some(format!("删除后重扫失败: {e}"));
+            }
+        }
+        cx.notify();
     }
 
     /// 进入编辑：载入当前模块意图文本（切换模块时重置脏标记）。
@@ -416,6 +585,12 @@ impl Workbench {
         let (Some(id), Some(root)) = (self.selected_id.clone(), self.project_root.clone()) else {
             return;
         };
+        // 草稿模块尚未落盘，无 AGENTS.md 可写；请走 Grill Me。
+        if self.is_draft(&id) {
+            self.status_message = Some("草稿模块尚未落盘，请点击 Grill Me 确认名称与 id 后再保存意图".to_string());
+            cx.notify();
+            return;
+        }
         let text = self.spec_editor.read(cx).value().to_string();
         let Some(path) = self.duang.module(&id).map(|m| m.path.clone()) else {
             return;
@@ -736,12 +911,18 @@ impl Workbench {
             )
     }
 
-    fn render_sidebar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let modules = self.duang.modules.clone();
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let modules = self.tree_modules.clone();
         let module_ix = self.module_ix.clone();
         let tree_state = self.tree_state.clone();
         let tree_arg = tree_state.clone();
         let selected_id = self.selected_id.clone();
+        let weak_this = cx.entity().downgrade();
+        let menu_modules = modules.clone();
+        let menu_ix = module_ix.clone();
+        let draft_ids: std::collections::HashSet<String> =
+            self.drafts.iter().map(|m| m.id.clone()).collect();
+        let row_draft_ids = draft_ids.clone();
 
         v_flex()
             .w(px(292.))
@@ -820,6 +1001,15 @@ impl Workbench {
                                     div().text_size(px(11.)).text_color(color).child(mark),
                                 );
                             }
+                        // 草稿标记：仅内存占位，尚未落盘。
+                        if row_draft_ids.contains(&id) {
+                            row = row.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(tokens::violet())
+                                    .child("草稿"),
+                            );
+                        }
                         let click_id = id.clone();
                         let ts = tree_state.clone();
                         ListItem::new(SharedString::from(format!("tree-row-{id}")))
@@ -833,6 +1023,69 @@ impl Workbench {
                                 });
                             })
                             .child(row)
+                    })
+                    // 右键菜单：新建三类子模块 + 删除（仅叶子/空容器可删，否则隐藏）。
+                    .context_menu(move |_ix, entry, mut menu, _window, _cx| {
+                        let id = entry.item().id.to_string();
+                        let Some(meta) = menu_ix.get(&id).map(|&i| menu_modules[i].clone()) else {
+                            return menu;
+                        };
+                        let is_draft = draft_ids.contains(&id);
+                        // 新建子模块仅限已落盘模块：草稿 id/路径未定，嵌套会失稳。
+                        if !is_draft {
+                            for (label, kind, icon) in [
+                                ("新建容器模块", ModuleKind::Container, IconName::Boxes),
+                                ("新建逻辑模块", ModuleKind::Logic, IconName::Box),
+                                ("新建UI模块", ModuleKind::Ui, IconName::LayoutDashboard),
+                            ] {
+                                let weak = weak_this.clone();
+                                let parent_id = id.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .icon(Icon::new(icon))
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(handle) = weak.upgrade() {
+                                                handle.update(cx, |this, cx| {
+                                                    this.create_draft(&parent_id, kind, cx);
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                        }
+                        // 删除：根模块不可删；有子模块（含草稿）不可删 → 隐藏菜单项。
+                        let deletable = meta.kind != ModuleKind::Root
+                            && !menu_modules
+                                .iter()
+                                .any(|x| x.parent_path() == Some(meta.path.as_str()));
+                        if deletable {
+                            if !is_draft {
+                                menu = menu.separator();
+                            }
+                            let weak = weak_this.clone();
+                            let delete_id = id.clone();
+                            let delete_meta = meta.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("删除模块")
+                                    .icon(Icon::new(IconName::Trash))
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(handle) = weak.upgrade() {
+                                            handle.update(cx, |this, cx| {
+                                                if this.is_draft(&delete_id) {
+                                                    // 草稿无磁盘内容，直接移除占位。
+                                                    this.delete_module(&delete_id, cx);
+                                                } else {
+                                                    // 真实模块：先弹警告确认。
+                                                    this.delete_dialog.update(cx, |dlg, cx| {
+                                                        dlg.show(delete_meta.clone(), cx);
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    }),
+                            );
+                        }
+                        menu
                     }),
                 ),
             )
@@ -901,6 +1154,7 @@ impl Workbench {
 
         let kind_label = m.kind.label();
         let is_container = m.kind == ModuleKind::Container;
+        let is_draft = self.is_draft(&m.id);
         let build_label = match m.build_state {
             BuildState::Fresh => ("已重建 ✓", tokens::accent()),
             BuildState::Outdated => ("待重建 ⚠", tokens::amber()),
@@ -954,12 +1208,24 @@ impl Workbench {
                             .text_color(tokens::sky())
                             .child(kind_label),
                     )
-                    .when(!is_container, |row| {
+                    .when(!is_container && !is_draft, |row| {
                         row.child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(build_label.1)
                                 .child(build_label.0),
+                        )
+                    })
+                    .when(is_draft, |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .bg(tokens::muted())
+                                .text_size(px(11.5))
+                                .text_color(tokens::violet())
+                                .child("草稿 · 未落盘"),
                         )
                     })
                     .child(div().flex_1())
@@ -1013,7 +1279,11 @@ impl Workbench {
                 div()
                     .text_size(px(12.))
                     .text_color(tokens::fg_faint())
-                    .child(format!("{}/AGENTS.md", m.path)),
+                    .child(if is_draft {
+                        format!("{}/AGENTS.md（计划路径，Grill Me 确认后创建）", m.path)
+                    } else {
+                        format!("{}/AGENTS.md", m.path)
+                    }),
             )
             .child(
                 div()
@@ -1047,18 +1317,25 @@ impl Workbench {
                                 else {
                                     return;
                                 };
+                                // 草稿：id 为占位，父路径来自 path 层级，Grill 确认后落盘转正。
+                                let new_parent_path = if this.is_draft(&m.id) {
+                                    m.parent_path().map(str::to_string)
+                                } else {
+                                    None
+                                };
                                 let ctx = GrillContext {
                                     project_root: root,
                                     module_id: m.id.clone(),
-                                    module_name: m.name.clone(),
+                                    module_name: if new_parent_path.is_some() { None } else { m.name.clone() },
                                     module_path: m.path.clone(),
                                     kind: m.kind,
                                     current_spec: this.specs.get(&m.id).cloned().unwrap_or_default(),
+                                    new_parent_path,
                                 };
                                 this.grill_drawer.update(cx, |drawer, cx| drawer.start(ctx, cx));
                             })),
                     )
-                    .when(!is_container, |row| {
+                    .when(!is_container && !is_draft, |row| {
                         row.child(
                             Button::new("rebuild")
                                 .compact()
@@ -1113,10 +1390,19 @@ impl Render for Workbench {
             .bg(tokens::bg())
             .text_color(tokens::fg())
             .child(self.render_topbar(cx))
-            .child(h_flex().flex_1().min_h_0().child(self.render_sidebar(cx)).child(body))
-            .child(self.settings_dialog.clone())
-            .child(self.grill_drawer.clone())
-            .child(self.rebuild_dialog.clone())
+            // 主体区域 relative：抽屉/弹窗的 absolute inset_0 以它为定位基准，
+            // 不覆盖底部状态栏（否则 Grill 输入框会被状态栏盖住）。
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(h_flex().size_full().child(self.render_sidebar(cx)).child(body))
+                    .child(self.settings_dialog.clone())
+                    .child(self.grill_drawer.clone())
+                    .child(self.rebuild_dialog.clone())
+                    .child(self.delete_dialog.clone()),
+            )
             .when_some(self.status_message.clone(), |d, msg| {
                 d.child(
                     div()
