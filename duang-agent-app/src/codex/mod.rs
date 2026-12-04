@@ -50,7 +50,11 @@ struct Inner {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>,
     next_id: AtomicI64,
-    runtime: tokio::runtime::Runtime,
+    /// Arc 持有：pending 的异步任务也持有一份。若直接内嵌 Runtime，
+    /// 最后一个克隆在 tokio worker 上被丢弃时会触发
+    /// 「Cannot drop a runtime in a context where blocking is not allowed」panic，
+    /// 直接闪退整个应用。Arc 保证 Runtime 只在 gpui 主线程释放。
+    runtime: Arc<tokio::runtime::Runtime>,
     _child: Mutex<Child>,
 }
 
@@ -65,6 +69,7 @@ impl CodexClient {
             .worker_threads(2)
             .enable_all()
             .build()?;
+        let runtime = Arc::new(runtime);
         let mut cmd = Command::new(codex_bin);
         cmd.arg("app-server")
             .arg("--stdio")
@@ -94,6 +99,7 @@ impl CodexClient {
 
         // 读循环：逐行解析 JSONL，分发响应/通知/服务端请求。
         let reader_inner = inner.clone();
+        let reader_keepalive = inner.runtime.clone();
         inner.runtime.spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             loop {
@@ -108,15 +114,20 @@ impl CodexClient {
                         dispatch(&reader_inner, &tx, msg);
                     }
                     Ok(None) => {
+                        fail_pending(&reader_inner, "app-server 已退出");
                         let _ = tx.send(CodexEvent::Disconnected("app-server 已退出".into()));
                         break;
                     }
                     Err(e) => {
+                        fail_pending(&reader_inner, &format!("读取失败: {e}"));
                         let _ = tx.send(CodexEvent::Disconnected(format!("读取失败: {e}")));
                         break;
                     }
                 }
             }
+            // reader_inner 先于 keepalive 释放：Runtime 不会在 worker 上 Drop。
+            drop(reader_inner);
+            drop(reader_keepalive);
         });
 
         Ok((Self { inner }, rx))
@@ -155,14 +166,25 @@ impl CodexClient {
         line.push('\n');
         let inner = self.inner.clone();
         let handle = inner.runtime.handle().clone();
+        // 任务持有 runtime 的 Arc：即使 UI 侧已释放全部句柄，
+        // Runtime 也不会恰好在 worker 线程上被 Drop（那会 panic 闪退）。
+        let runtime_keepalive = inner.runtime.clone();
         handle
             .spawn(async move {
-                let mut guard = inner.stdin.lock().await;
-                let Some(stdin) = guard.as_mut() else {
-                    return Err("stdin 已关闭".to_string());
-                };
-                stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
-                stdin.flush().await.map_err(|e| e.to_string())
+                let write_result = async {
+                    let mut guard = inner.stdin.lock().await;
+                    let Some(stdin) = guard.as_mut() else {
+                        return Err("stdin 已关闭".to_string());
+                    };
+                    stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
+                    stdin.flush().await.map_err(|e| e.to_string())
+                }
+                .await;
+                // 显式顺序释放：Inner 先走，keepalive 最后走，
+                // Runtime 不会恰好在 worker 线程上 Drop（那会 abort 闪退）。
+                drop(inner);
+                drop(runtime_keepalive);
+                write_result
             })
             .await
             .map_err(|e| e.to_string())?
@@ -262,7 +284,15 @@ impl CodexClient {
         R: Send + 'static,
     {
         let client = self.clone();
-        self.inner.runtime.spawn(async move { f(client).await })
+        // 任务额外持有 runtime 的 Arc：任务结束时 client 在 worker 上被 Drop，
+        // 若它是最后一个 Inner 引用，内嵌 Runtime 会在异步上下文里 Drop → panic 闪退。
+        // keepalive 保证 Inner 先于这份 Arc 释放，Runtime 最终只在主线程 Drop。
+        let runtime_keepalive = self.inner.runtime.clone();
+        self.inner.runtime.spawn(async move {
+            let result = f(client).await;
+            drop(runtime_keepalive);
+            result
+        })
     }
 
     /// 关闭子进程。
@@ -272,6 +302,14 @@ impl CodexClient {
         if let Ok(mut stdin) = self.inner.stdin.try_lock() {
             *stdin = None;
         }
+    }
+}
+
+/// 断开时让所有等待中的请求立刻失败，避免 UI 侧永远挂起。
+fn fail_pending(inner: &Arc<Inner>, reason: &str) {
+    let drained: Vec<_> = inner.pending.lock().unwrap().drain().collect();
+    for (_, sender) in drained {
+        let _ = sender.send(Err(reason.to_string()));
     }
 }
 
@@ -356,7 +394,9 @@ mod tests {
             stdin: tokio::sync::Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
-            runtime: tokio::runtime::Builder::new_current_thread().build().unwrap(),
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_current_thread().build().unwrap(),
+            ),
             _child: Mutex::new(
                 Command::new("cmd").arg("/c").arg("exit").spawn().expect("spawn test child"),
             ),

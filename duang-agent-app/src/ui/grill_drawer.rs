@@ -77,6 +77,11 @@ pub struct GrillDrawer {
     messages: Vec<ChatMsg>,
     /// 当前流式中的助手消息下标。
     streaming_ix: Option<usize>,
+    /// 当前流式消息对应的 codex itemId：item 切换时另起新消息，
+    /// 避免多条 agentMessage 混写或留下空块。
+    streaming_item_id: Option<String>,
+    /// 本轮 turn 开始时的消息下标：TurnCompleted 汇总这之后的助手消息。
+    turn_start_ix: usize,
     /// 收敛后的完整助手输出（用于提取 spec 与 name）。
     converged_output: String,
     final_spec: String,
@@ -114,6 +119,8 @@ impl GrillDrawer {
             phase: Phase::Connecting,
             messages: Vec::new(),
             streaming_ix: None,
+            streaming_item_id: None,
+            turn_start_ix: 0,
             converged_output: String::new(),
             final_spec: String::new(),
             confirmed_name: None,
@@ -178,8 +185,8 @@ impl GrillDrawer {
                     Ok(thread_id) => {
                         this.thread_id = Some(thread_id);
                         this.phase = Phase::WaitingAgent;
-                        this.messages.push(ChatMsg { role: Role::Agent, text: String::new() });
-                        this.streaming_ix = Some(this.messages.len() - 1);
+                        // 不预置空消息：首个 delta 到达时再创建，避免空白块。
+                        this.turn_start_ix = this.messages.len();
                     }
                     Err(e) => {
                         this.error = Some(format!("grill 会话启动失败: {e}"));
@@ -210,20 +217,33 @@ impl GrillDrawer {
 
     fn handle_event(&mut self, event: CodexEvent, cx: &mut Context<Self>) {
         match event {
-            CodexEvent::MessageDelta { delta, .. } => {
-                if let Some(ix) = self.streaming_ix {
-                    self.messages[ix].text.push_str(&delta);
-                } else {
-                    self.messages.push(ChatMsg { role: Role::Agent, text: delta });
+            CodexEvent::MessageDelta { item_id, delta, .. } => {
+                // item 切换（一轮里 codex 可能输出多条 agentMessage）→ 另起新消息，
+                // 不再把不同 item 的文本混写进同一条。
+                let same_item = self.streaming_ix.is_some()
+                    && self.streaming_item_id.as_deref() == Some(item_id.as_str());
+                if !same_item {
+                    self.messages.push(ChatMsg { role: Role::Agent, text: String::new() });
                     self.streaming_ix = Some(self.messages.len() - 1);
+                    self.streaming_item_id = Some(item_id);
                 }
+                if let Some(ix) = self.streaming_ix
+                    && let Some(msg) = self.messages.get_mut(ix) {
+                        msg.text.push_str(&delta);
+                    }
             }
             CodexEvent::TurnCompleted(_) => {
-                let output = self
-                    .streaming_ix
-                    .map(|ix| self.messages[ix].text.clone())
-                    .unwrap_or_default();
+                // 汇总本轮所有助手消息（可能分多个 item），而非只看最后一条。
+                let output = self.messages[self.turn_start_ix.min(self.messages.len())..]
+                    .iter()
+                    .filter(|m| m.role == Role::Agent)
+                    .map(|m| m.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 self.streaming_ix = None;
+                self.streaming_item_id = None;
+                // 清理本轮遗留的空消息（无 delta 的占位块）。
+                self.messages.retain(|m| m.role != Role::Agent || !m.text.trim().is_empty());
                 let is_draft = self.ctx.as_ref().is_some_and(|c| c.new_parent_path.is_some());
                 let confirmed_name = grill::extract_confirmed_name(&output);
                 let confirmed_id = if is_draft {
@@ -311,8 +331,10 @@ impl GrillDrawer {
             return;
         };
         self.messages.push(ChatMsg { role: Role::User, text: text.clone() });
-        self.messages.push(ChatMsg { role: Role::Agent, text: String::new() });
-        self.streaming_ix = Some(self.messages.len() - 1);
+        // 不预置空的 AI 消息：首个 delta 到达时再创建，避免空白块。
+        self.turn_start_ix = self.messages.len();
+        self.streaming_ix = None;
+        self.streaming_item_id = None;
         self.phase = Phase::WaitingAgent;
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -410,6 +432,7 @@ impl GrillDrawer {
         }
         self.thread_id = None;
         self.streaming_ix = None;
+        self.streaming_item_id = None;
         self.pending_request = None;
         self.converged_output.clear();
         self.final_spec.clear();
@@ -468,7 +491,13 @@ impl Render for GrillDrawer {
             .unwrap_or_default();
         let phase = self.phase;
         let can_send = phase == Phase::WaitingUser;
-        let messages: Vec<_> = self.messages.clone();
+        // 空白消息不渲染（流式占位/异常残留），避免对话里出现空块。
+        let messages: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| !m.text.trim().is_empty())
+            .cloned()
+            .collect();
         let pending = self.pending_request.clone();
         let error = self.error.clone();
         let commit_note = self.commit_note.clone();
