@@ -5,8 +5,14 @@
 //! （`codex app-server generate-json-schema`）。原计划的 git 依赖
 //! codex-app-server-protocol 因网络无法克隆，按计划声明的降级路线
 //! 改为手写最小客户端：只覆盖本应用用到的方法，未知消息宽容忽略。
+//!
+//! 进程链约定（实测教训）：PATH 中的 `codex` 往往是包管理器 shim
+//! （vite-plus shim exe / pnpm codex.cmd → node codex.js → 原生 exe）。
+//! GUI 无控制台环境下 shim 链的 stdio 转发会中途断开（app-server 收不到
+//! 第二轮 turn/start，UI 却读到 stdout EOF）。因此优先解析并直连原生
+//! codex.exe；stderr 保留环形缓冲，断开时随原因上报，便于诊断。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -36,8 +42,45 @@ pub enum CodexEvent {
     OtherRequest { request_id: Value, method: String, params: Value },
     /// 服务端错误通知。
     Error(String),
-    /// 子进程退出 / IO 断开。
+    /// 子进程退出 / IO 断开（附退出码与 stderr 尾部，便于诊断）。
     Disconnected(String),
+}
+
+/// tokio Runtime 的共享持有者。
+///
+/// Runtime::drop 会阻塞等待 worker 退出，**禁止在异步上下文里执行**
+/// （否则 tokio 直接 abort，整个 GUI 进程闪退）。最后一个 Arc 引用可能
+/// 在任意线程（含 tokio worker）归零，因此 RuntimeCell::drop 把 Runtime
+/// 移交给一条专用 std 线程释放，任何归零路径都安全。
+#[derive(Clone)]
+struct SharedRuntime(Arc<RuntimeCell>);
+
+struct RuntimeCell(Mutex<Option<tokio::runtime::Runtime>>);
+
+impl Drop for RuntimeCell {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.lock().unwrap().take() {
+            std::thread::spawn(move || drop(rt));
+        }
+    }
+}
+
+impl SharedRuntime {
+    fn new(rt: tokio::runtime::Runtime) -> Self {
+        Self(Arc::new(RuntimeCell(Mutex::new(Some(rt)))))
+    }
+
+    fn spawn<F>(&self, fut: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.0.0.lock().unwrap().as_ref().expect("runtime alive").spawn(fut)
+    }
+
+    fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.0.0.lock().unwrap().as_ref().expect("runtime alive").block_on(fut)
+    }
 }
 
 /// 客户端句柄：clone 后可在任意线程发送请求。
@@ -50,13 +93,13 @@ struct Inner {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>,
     next_id: AtomicI64,
-    /// Arc 持有：pending 的异步任务也持有一份。若直接内嵌 Runtime，
-    /// 最后一个克隆在 tokio worker 上被丢弃时会触发
-    /// 「Cannot drop a runtime in a context where blocking is not allowed」panic，
-    /// 直接闪退整个应用。Arc 保证 Runtime 只在 gpui 主线程释放。
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: SharedRuntime,
     _child: Mutex<Child>,
+    /// stderr 环形缓冲（最多 STDERR_TAIL 行），断开时随原因上报。
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
+
+const STDERR_TAIL: usize = 40;
 
 impl CodexClient {
     /// 拉起 `codex app-server`（stdio JSONL）。调用方负责把 events 接收端
@@ -65,17 +108,24 @@ impl CodexClient {
         codex_bin: &str,
         cwd: Option<&Path>,
     ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<CodexEvent>)> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        let runtime = Arc::new(runtime);
-        let mut cmd = Command::new(codex_bin);
+        let runtime = SharedRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?,
+        );
+        // 传入 "codex" 时解析原生 exe，避开包管理器 shim 链（见模块注释）。
+        let bin = if codex_bin == "codex" {
+            resolve_codex_bin()
+        } else {
+            PathBuf::from(codex_bin)
+        };
+        let mut cmd = Command::new(&bin);
         cmd.arg("app-server")
             .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         // Windows：GUI 应用（无控制台）下拉起 codex.cmd 这类控制台子进程，
         // 系统会为其新建可见终端；CREATE_NO_WINDOW 抑制该窗口。
@@ -87,22 +137,36 @@ impl CodexClient {
         let mut child = runtime.block_on(async { cmd.spawn() })?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let inner = Arc::new(Inner {
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             runtime,
             _child: Mutex::new(child),
+            stderr_tail: stderr_tail.clone(),
+        });
+
+        // stderr 读循环：只留尾部若干行，供断开诊断（不阻塞、不透传 UI）。
+        inner.runtime.spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut tail = stderr_tail.lock().unwrap();
+                if tail.len() >= STDERR_TAIL {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
         });
 
         // 读循环：逐行解析 JSONL，分发响应/通知/服务端请求。
         let reader_inner = inner.clone();
-        let reader_keepalive = inner.runtime.clone();
         inner.runtime.spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
-            loop {
+            let disconnect = loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {
@@ -113,21 +177,12 @@ impl CodexClient {
                         };
                         dispatch(&reader_inner, &tx, msg);
                     }
-                    Ok(None) => {
-                        fail_pending(&reader_inner, "app-server 已退出");
-                        let _ = tx.send(CodexEvent::Disconnected("app-server 已退出".into()));
-                        break;
-                    }
-                    Err(e) => {
-                        fail_pending(&reader_inner, &format!("读取失败: {e}"));
-                        let _ = tx.send(CodexEvent::Disconnected(format!("读取失败: {e}")));
-                        break;
-                    }
+                    Ok(None) => break disconnect_reason(&reader_inner, "app-server 已退出"),
+                    Err(e) => break disconnect_reason(&reader_inner, &format!("读取失败: {e}")),
                 }
-            }
-            // reader_inner 先于 keepalive 释放：Runtime 不会在 worker 上 Drop。
-            drop(reader_inner);
-            drop(reader_keepalive);
+            };
+            fail_pending(&reader_inner, &disconnect);
+            let _ = tx.send(CodexEvent::Disconnected(disconnect));
         });
 
         Ok((Self { inner }, rx))
@@ -165,26 +220,15 @@ impl CodexClient {
         let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         line.push('\n');
         let inner = self.inner.clone();
-        let handle = inner.runtime.handle().clone();
-        // 任务持有 runtime 的 Arc：即使 UI 侧已释放全部句柄，
-        // Runtime 也不会恰好在 worker 线程上被 Drop（那会 panic 闪退）。
-        let runtime_keepalive = inner.runtime.clone();
-        handle
+        let runtime = inner.runtime.clone();
+        runtime
             .spawn(async move {
-                let write_result = async {
-                    let mut guard = inner.stdin.lock().await;
-                    let Some(stdin) = guard.as_mut() else {
-                        return Err("stdin 已关闭".to_string());
-                    };
-                    stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
-                    stdin.flush().await.map_err(|e| e.to_string())
-                }
-                .await;
-                // 显式顺序释放：Inner 先走，keepalive 最后走，
-                // Runtime 不会恰好在 worker 线程上 Drop（那会 abort 闪退）。
-                drop(inner);
-                drop(runtime_keepalive);
-                write_result
+                let mut guard = inner.stdin.lock().await;
+                let Some(stdin) = guard.as_mut() else {
+                    return Err("stdin 已关闭".to_string());
+                };
+                stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
+                stdin.flush().await.map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())?
@@ -284,15 +328,7 @@ impl CodexClient {
         R: Send + 'static,
     {
         let client = self.clone();
-        // 任务额外持有 runtime 的 Arc：任务结束时 client 在 worker 上被 Drop，
-        // 若它是最后一个 Inner 引用，内嵌 Runtime 会在异步上下文里 Drop → panic 闪退。
-        // keepalive 保证 Inner 先于这份 Arc 释放，Runtime 最终只在主线程 Drop。
-        let runtime_keepalive = self.inner.runtime.clone();
-        self.inner.runtime.spawn(async move {
-            let result = f(client).await;
-            drop(runtime_keepalive);
-            result
-        })
+        self.inner.runtime.spawn(async move { f(client).await })
     }
 
     /// 关闭子进程。
@@ -303,6 +339,22 @@ impl CodexClient {
             *stdin = None;
         }
     }
+}
+
+/// 断开原因：基础描述 + 退出码 + stderr 尾部（诊断 shim/配置/网络问题）。
+fn disconnect_reason(inner: &Arc<Inner>, base: &str) -> String {
+    let mut reason = base.to_string();
+    if let Ok(mut child) = inner._child.lock()
+        && let Ok(Some(status)) = child.try_wait() {
+            reason.push_str(&format!("（退出码 {status}）"));
+        }
+    let tail = inner.stderr_tail.lock().unwrap();
+    if !tail.is_empty() {
+        // 只取最后 5 行，避免状态条过长。
+        let lines: Vec<&str> = tail.iter().rev().take(5).rev().map(String::as_str).collect();
+        reason.push_str(&format!("；stderr: {}", lines.join(" | ")));
+    }
+    reason
 }
 
 /// 断开时让所有等待中的请求立刻失败，避免 UI 侧永远挂起。
@@ -378,9 +430,93 @@ fn dispatch(inner: &Arc<Inner>, tx: &mpsc::UnboundedSender<CodexEvent>, msg: Val
     }
 }
 
-/// 查找本机 codex 可执行文件（PATH 中的 codex；Windows 下 codex.cmd 由
-/// Command 自动解析）。找不到时返回 "codex" 让 spawn 报错给界面。
-pub fn codex_bin() -> PathBuf {
+/// 本机 codex 原生可执行文件的 target triple（vendor 目录名）。
+fn vendor_triple() -> &'static str {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    { "x86_64-pc-windows-msvc" }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    { "aarch64-pc-windows-msvc" }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    { "aarch64-apple-darwin" }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    { "x86_64-apple-darwin" }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    { "x86_64-unknown-linux-musl" }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { "aarch64-unknown-linux-musl" }
+}
+
+/// 从 pnpm 的 codex.cmd 脚本文本推导原生 exe 路径。
+///
+/// 复刻 codex.js 的查找顺序：主包根/vendor/<triple>/bin →
+/// 平台包 @openai/codex-<os>-<arch>/vendor/<triple>/bin（pnpm 实际布局）。
+/// 路径经 canonicalize：pnpm 主包是符号链接，且脚本路径含 `..`。
+fn native_from_cmd_script(text: &str, cmd_dir: &Path) -> Option<PathBuf> {
+    // cmd 语义：%~dp0 总带尾分隔符。
+    let dir_str = format!("{}{}", cmd_dir.to_string_lossy(), std::path::MAIN_SEPARATOR);
+    let expanded = text.replace("%~dp0", &dir_str);
+    let idx = expanded.find("codex.js")?;
+    let start = expanded[..idx].rfind('"')? + 1;
+    let js = PathBuf::from(format!("{}codex.js", &expanded[start..idx]));
+    // js = <包根>/bin/codex.js
+    let pkg = js.parent()?.parent()?.canonicalize().ok()?;
+    let exe_name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let vendor_exe = |root: &Path| {
+        root.join("vendor")
+            .join(vendor_triple())
+            .join("bin")
+            .join(exe_name)
+    };
+    // 1) 主包自带 vendor（npm/bun 布局）。
+    let direct = vendor_exe(&pkg);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // 2) 平台包（pnpm 布局）：按 Node require.resolve 语义从主包向上
+    //    逐级找 node_modules/@openai/codex-<os>-<arch>（pnpm 把平台包
+    //    放在 .pnpm/<主包>/node_modules 下，与主包同级而非其内部）。
+    let platform_pkg = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "codex-win32-x64",
+        ("windows", "aarch64") => "codex-win32-arm64",
+        ("linux", "x86_64") => "codex-linux-x64",
+        ("linux", "aarch64") => "codex-linux-arm64",
+        ("macos", "x86_64") => "codex-darwin-x64",
+        ("macos", "aarch64") => "codex-darwin-arm64",
+        _ => return None,
+    };
+    let mut cur: &Path = &pkg;
+    loop {
+        let platform = cur.join("node_modules").join("@openai").join(platform_pkg);
+        let exe = vendor_exe(&platform);
+        if exe.is_file() {
+            return Some(exe);
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return None,
+        }
+    }
+}
+
+/// 解析原生 codex 可执行文件，避开包管理器 shim 链。
+///
+/// 顺序：PATH 中各目录的 codex.cmd（pnpm）推导 vendor 原生 exe →
+/// PATH 中直接摆放的 codex.exe（同目录无 shim 标记）→ 回退 "codex"。
+pub fn resolve_codex_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cmd = dir.join("codex.cmd");
+            if let Ok(text) = std::fs::read_to_string(&cmd)
+                && let Some(exe) = native_from_cmd_script(&text, &dir) {
+                    return exe;
+                }
+            let exe = dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+            // 同目录有 shim 标记说明 exe 只是转发器，跳过。
+            if exe.is_file() && !dir.join("codex.shim").exists() && !cmd.exists() {
+                return exe;
+            }
+        }
+    }
     PathBuf::from("codex")
 }
 
@@ -394,12 +530,13 @@ mod tests {
             stdin: tokio::sync::Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
-            runtime: Arc::new(
+            runtime: SharedRuntime::new(
                 tokio::runtime::Builder::new_current_thread().build().unwrap(),
             ),
             _child: Mutex::new(
                 Command::new("cmd").arg("/c").arg("exit").spawn().expect("spawn test child"),
             ),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -500,5 +637,57 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_exe_derived_from_pnpm_cmd_script() {
+        // 模拟 pnpm codex.cmd 的真实文本（%~dp0 变量 + 引号路径 + .. 段）。
+        let dir = std::env::temp_dir().join("duang-codex-resolve-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let pkg = dir.join("global/v11/hash/node_modules/@openai/codex");
+        // pnpm 布局：vendor 在平台包里，主包只有 bin/node_modules。
+        let platform = pkg.join("node_modules/@openai").join(match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", "x86_64") => "codex-win32-x64",
+            ("windows", "aarch64") => "codex-win32-arm64",
+            ("linux", "x86_64") => "codex-linux-x64",
+            ("linux", "aarch64") => "codex-linux-arm64",
+            ("macos", "x86_64") => "codex-darwin-x64",
+            ("macos", "aarch64") => "codex-darwin-arm64",
+            _ => unreachable!(),
+        });
+        let exe = platform.join("vendor").join(vendor_triple()).join("bin").join(if cfg!(windows) { "codex.exe" } else { "codex" });
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"stub").unwrap();
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script = format!(
+            "@SETLOCAL\n@IF EXIST \"%~dp0node.exe\" (\n  \"%~dp0node.exe\"  \"%~dp0..\\global\\v11\\hash\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\n) ELSE (\n  node  \"%~dp0..\\global\\v11\\hash\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\n)\n"
+        );
+        let got = native_from_cmd_script(&script, &bin_dir).expect("应推导出原生 exe");
+        assert_eq!(got.canonicalize().unwrap(), exe.canonicalize().unwrap());
+        // 脚本指向的包不存在 → None（回退 shim）。
+        let missing = native_from_cmd_script("\"%~dp0..\\nope\\codex.js\"", &bin_dir);
+        assert!(missing.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn disconnect_reason_includes_stderr_tail() {
+        let inner = test_inner();
+        {
+            let mut tail = inner.stderr_tail.lock().unwrap();
+            for i in 0..(STDERR_TAIL + 10) {
+                if tail.len() >= STDERR_TAIL {
+                    tail.pop_front();
+                }
+                tail.push_back(format!("line {i}"));
+            }
+        }
+        let reason = disconnect_reason(&inner, "app-server 已退出");
+        assert!(reason.starts_with("app-server 已退出"));
+        assert!(reason.contains("stderr:"));
+        assert!(reason.contains(&format!("line {}", STDERR_TAIL + 9)));
+        assert!(!reason.contains("line 0"));
     }
 }

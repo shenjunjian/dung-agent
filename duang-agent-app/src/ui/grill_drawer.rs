@@ -82,6 +82,14 @@ pub struct GrillDrawer {
     streaming_item_id: Option<String>,
     /// 本轮 turn 开始时的消息下标：TurnCompleted 汇总这之后的助手消息。
     turn_start_ix: usize,
+    /// 会话代号：每次 start() 递增，用于丢弃旧会话的排队事件。
+    generation: u64,
+    /// 自动重连尝试次数（TurnCompleted 成功后归零）。
+    reconnect_attempts: u32,
+    /// 连接已断开：下次发送时自动重连并携带对话历史重放。
+    disconnected: bool,
+    /// 最近一次已发送但尚未得到回复的用户消息（断线重放/手动重发用）。
+    last_user_answer: Option<String>,
     /// 收敛后的完整助手输出（用于提取 spec 与 name）。
     converged_output: String,
     final_spec: String,
@@ -121,6 +129,10 @@ impl GrillDrawer {
             streaming_ix: None,
             streaming_item_id: None,
             turn_start_ix: 0,
+            generation: 0,
+            reconnect_attempts: 0,
+            disconnected: false,
+            last_user_answer: None,
             converged_output: String::new(),
             final_spec: String::new(),
             confirmed_name: None,
@@ -142,20 +154,14 @@ impl GrillDrawer {
         self.messages.clear();
         self.error = None;
         self.commit_note.clear();
+        self.reconnect_attempts = 0;
+        self.disconnected = false;
+        self.last_user_answer = None;
         self.messages.push(ChatMsg {
             role: Role::System,
             text: format!("正在连接 codex，对模块「{}」开始意图拷问…", ctx.module_name.as_deref().unwrap_or(&ctx.module_id)),
         });
         cx.notify();
-
-        let root = ctx.project_root.clone();
-        let Ok((client, rx)) = CodexClient::spawn("codex", Some(&root)) else {
-            self.error = Some("无法启动 codex app-server（请确认本机已安装 codex-cli）".into());
-            cx.notify();
-            return;
-        };
-        self.client = Some(client.clone());
-        self.pump_events(rx, cx);
 
         // 握手 + 起线程 + 首轮追问。
         let first_prompt = grill::build_grill_prompt(
@@ -171,6 +177,24 @@ impl GrillDrawer {
             None,
             ctx.new_parent_path.as_deref(),
         );
+        self.spawn_session(first_prompt, cx);
+    }
+
+    /// 拉起 codex 会话并发送首轮 prompt（start 与断线重连共用）。
+    /// 每次调用递增 generation：旧会话的排队事件（含 Disconnected）一律丢弃。
+    fn spawn_session(&mut self, first_prompt: String, cx: &mut Context<Self>) {
+        let Some(ctx) = self.ctx.clone() else { return };
+        self.generation += 1;
+        let generation = self.generation;
+        let root = ctx.project_root.clone();
+        let Ok((client, rx)) = CodexClient::spawn("codex", Some(&root)) else {
+            self.error = Some("无法启动 codex app-server（请确认本机已安装 codex-cli）".into());
+            cx.notify();
+            return;
+        };
+        self.client = Some(client.clone());
+        self.pump_events(rx, generation, cx);
+
         let weak = cx.weak_entity();
         let handle = client.run(move |c| async move {
             c.initialize().await?;
@@ -181,6 +205,9 @@ impl GrillDrawer {
         cx.spawn(async move |_this, cx| {
             let result = handle.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = weak.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return; // 旧会话的启动结果：丢弃
+                }
                 match result {
                     Ok(thread_id) => {
                         this.thread_id = Some(thread_id);
@@ -199,15 +226,28 @@ impl GrillDrawer {
     }
 
     /// 把 codex 事件通道桥接到 gpui 主循环。
-    fn pump_events(&mut self, mut rx: mpsc::UnboundedReceiver<CodexEvent>, cx: &mut Context<Self>) {
+    /// generation：会话代号。start() 每次递增，旧 pump 醒来发现代号不匹配即退出，
+    /// 避免旧会话的排队事件（Disconnected 等）污染新会话。
+    fn pump_events(
+        &mut self,
+        mut rx: mpsc::UnboundedReceiver<CodexEvent>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.recv().await {
                 let done = matches!(event, CodexEvent::Disconnected(_));
                 let _ = this.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return; // 旧会话事件：丢弃
+                    }
                     this.handle_event(event, cx);
                     cx.notify();
                 });
-                if done {
+                let stale = this
+                    .update(cx, |this, _| this.generation != generation)
+                    .unwrap_or(true);
+                if done || stale {
                     break;
                 }
             }
@@ -233,6 +273,10 @@ impl GrillDrawer {
                     }
             }
             CodexEvent::TurnCompleted(_) => {
+                // 本轮完整收到回复：连接健康，重置重连计数与待重放消息。
+                self.reconnect_attempts = 0;
+                self.last_user_answer = None;
+                self.disconnected = false;
                 // 汇总本轮所有助手消息（可能分多个 item），而非只看最后一条。
                 let output = self.messages[self.turn_start_ix.min(self.messages.len())..]
                     .iter()
@@ -314,6 +358,25 @@ impl GrillDrawer {
             CodexEvent::Disconnected(reason) => {
                 if self.open && self.phase != Phase::Persisted {
                     self.error = Some(reason);
+                    self.disconnected = true;
+                    self.streaming_ix = None;
+                    self.streaming_item_id = None;
+                    // 正在等 AI 回复时断开：自动重连重放（有限次数）。
+                    // 等用户输入时断开：不自动重连，用户下次发送时携带历史重连。
+                    if self.phase == Phase::WaitingAgent && self.reconnect_attempts < 2 {
+                        self.reconnect_attempts += 1;
+                        self.messages.push(ChatMsg {
+                            role: Role::System,
+                            text: format!("连接中断，正在自动重连（第 {} 次）…", self.reconnect_attempts),
+                        });
+                        self.reconnect(cx);
+                    } else {
+                        self.phase = Phase::WaitingUser;
+                        self.messages.push(ChatMsg {
+                            role: Role::System,
+                            text: "连接已断开。直接发送消息即可自动重连并继续对话。".into(),
+                        });
+                    }
                 }
             }
             CodexEvent::Ready => {}
@@ -321,24 +384,75 @@ impl GrillDrawer {
         let _ = cx;
     }
 
-    /// 发送用户回答（新一轮 turn）。
+    /// 断线重连：用对话历史 + 待重放的用户回答重建会话。
+    /// 新 thread 是全新上下文，必须把已有问答带回去，AI 才能接着追问。
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        let Some(ctx) = self.ctx.clone() else { return };
+        if let Some(client) = self.client.take() {
+            client.shutdown();
+        }
+        self.thread_id = None;
+        self.phase = Phase::Connecting;
+        let mut prompt = grill::build_grill_prompt(
+            ctx.kind,
+            &ctx.module_id,
+            ctx.module_name.as_deref(),
+            &ctx.current_spec,
+            "（连接中断后重建会话。以下是此前对话记录，请从中断处继续，不要重复已确认的问题。）",
+            None,
+            ctx.new_parent_path.as_deref(),
+        );
+        // 对话历史（只带用户/AI 消息，系统提示不进上下文）。
+        // 待重放的用户回答已在 messages 里，随历史一并带回，不重复附加。
+        let history: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.role != Role::System && !m.text.trim().is_empty())
+            .map(|m| {
+                let who = if m.role == Role::User { "用户" } else { "AI" };
+                format!("{who}: {}", m.text)
+            })
+            .collect();
+        if !history.is_empty() {
+            prompt.push_str("\n\n## 此前对话记录\n");
+            prompt.push_str(&history.join("\n\n"));
+            prompt.push_str(
+                "\n\n若记录最后一条是用户消息，说明该回答尚未处理：请据此继续追问或收敛，不要重复已确认的问题。",
+            );
+        }
+        self.spawn_session(prompt, cx);
+    }
+
+    /// 发送用户回答（新一轮 turn）。断线时自动重连并携带这个新回答重放。
     fn send_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         if text.trim().is_empty() || self.phase != Phase::WaitingUser {
             return;
         }
-        let (Some(client), Some(thread_id)) = (self.client.clone(), self.thread_id.clone()) else {
-            return;
-        };
         self.messages.push(ChatMsg { role: Role::User, text: text.clone() });
+        self.last_user_answer = Some(text.clone());
         // 不预置空的 AI 消息：首个 delta 到达时再创建，避免空白块。
         self.turn_start_ix = self.messages.len();
         self.streaming_ix = None;
         self.streaming_item_id = None;
-        self.phase = Phase::WaitingAgent;
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
+        // 连接已断开：重连（历史 + 本次回答已入 messages，reconnect 一并带走）。
+        if self.disconnected || self.client.is_none() || self.thread_id.is_none() {
+            self.messages.push(ChatMsg {
+                role: Role::System,
+                text: "正在重连 codex 并发送你的回答…".into(),
+            });
+            self.reconnect(cx);
+            cx.notify();
+            return;
+        }
+        let (Some(client), Some(thread_id)) = (self.client.clone(), self.thread_id.clone()) else {
+            return;
+        };
+        self.phase = Phase::WaitingAgent;
+        let generation = self.generation;
         let weak = cx.weak_entity();
         let handle = client.run(move |c| async move {
             c.start_turn(&thread_id, &text).await.map(|_| ())
@@ -346,6 +460,9 @@ impl GrillDrawer {
         cx.spawn(async move |_this, cx| {
             if let Err(e) = handle.await.map_err(|e| e.to_string()).and_then(|r| r) {
                 let _ = weak.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
                     this.error = Some(format!("发送失败: {e}"));
                     this.phase = Phase::WaitingUser;
                     cx.notify();
@@ -433,6 +550,8 @@ impl GrillDrawer {
         self.thread_id = None;
         self.streaming_ix = None;
         self.streaming_item_id = None;
+        self.disconnected = false;
+        self.last_user_answer = None;
         self.pending_request = None;
         self.converged_output.clear();
         self.final_spec.clear();
