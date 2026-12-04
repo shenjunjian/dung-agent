@@ -61,6 +61,7 @@ description: duang-agent 开发规程：意图（AGENTS.md）先行、按模块�
 6. 在获取用户需求时，如果遇到架构决策记录、术语表，则更新到根目录的`AGENTS.md`
 7. grillme 询问结束后，将结论保存到模块的`AGENTS.md`，并更新 `duang.json`中模块的状态等。
 8. grillme 询问结束后，要继续询问：意图已落盘，是否立即进行开发或重建整个模块？
+9. 新建的模块在grill me时，要落实清楚模块名称，模块id， 并在落盘时，创建相应的模块文件夹并更新`duang.json`。
 
 ## 如何根据AGENTS.md 进行开发
 
