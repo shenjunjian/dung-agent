@@ -11,7 +11,7 @@
 - reqwest（no_proxy，仅回环 HTTP）+ base64 + futures-util：opencode 本地 HTTP/SSE。
 - 模块结构（`src/`）：
   - `agent/`：多智能体后端抽象（逻辑模块）。`mod.rs` 定义 AgentKind / AgentEvent / AgentClient / SessionMode / RequestReply；`codex.rs` 为 `codex app-server` stdio JSON-RPC 客户端；`opencode/` 为私有 `opencode serve` HTTP+SSE 客户端（`mod.rs` 进程与 HTTP，`events.rs` v2 帧→AgentEvent 纯映射）；`runtime.rs` 共享 runtime。
-  - `data/`：项目数据模型与持久化（model/store/scan/agents_md/recent/settings）。store 读取 duang.json 时容忍 UTF-8 BOM（AI/PowerShell 写盘常见），写盘统一无 BOM。settings.rs 含所选智能体（AppSettings.agent）、两个 CLI 的版本探测与连接信息读取（脱敏）。
+  - `data/`：项目数据模型与持久化（model/store/scan/agents_md/recent/settings/local_skills）。store 读取 duang.json 时容忍 UTF-8 BOM（AI/PowerShell 写盘常见），写盘统一无 BOM。settings.rs 含所选智能体（AppSettings.agent）、两个 CLI 的版本探测与连接信息读取（脱敏）。local_skills.rs 解析并枚举 exe 旁 `skills/` 目录（应用本地技能，ADR-0006），供 codex extraRoots 挂载、opencode 提示词片段与设置页展示。
   - `grill/`：Grill Me 提示词模板（含命令 AI 自行落盘的步骤）与收敛标记解析。落盘由 AI 在可写会话中完成，应用侧只核实磁盘并同步模块树。
   - `rebuild/`：ReBuild 提示词组装与结果判定（REBUILD_DONE / REBUILD_FAILED）。
   - `ui/`：gpui 界面（workbench / overview / grill_drawer / rebuild_dialog / settings_dialog / theme 等）。grill_drawer 与 rebuild_dialog 只面向统一 AgentEvent 编程，按 settings.agent 拉起后端。
@@ -19,7 +19,7 @@
 
 ## 交付产物与启动
 
-- 交付：Windows 桌面可执行文件（gpui GUI）。
+- 交付：Windows 桌面可执行文件（gpui GUI）。**发布包 = exe + 同级 `skills/` 目录**（duang-develop 与 ui-ux-pro 全家桶，约 11MB，不编译进 exe）；仓库内 `skills/` 即发行资产源，开发时 `cargo run` 的 exe 在 target/debug 下，local_skills 向上回退祖先目录命中它。
 - 开发：`cargo run`；测试：`cargo test`；探针：`cargo run --example codex_probe` / `cargo run --example opencode_probe`。
 
 ## 约束
@@ -104,6 +104,32 @@ AI 于是自行写盘并撞上 read-only 被拒。该策略事实上从未工作
 文件，以免覆盖 AI 的实际产出；文件不存在则拒绝转正，避免空壳节点。
 代价：失去应用侧「只提交意图文件」的强制保证，改由提示词约束 AI；
 应用侧落盘链 persist.rs 随之删除（已无调用者）。
+
+## ADR-0006
+
+### 应用本地 skills：exe 旁 skills/ 目录，双后端接入
+
+上下文：grillMe / ReBuild 依赖 duang-develop 与 ui-ux-pro-max 两个技能，
+原状依赖用户环境已安装（~/.codex/skills 等），新机器上 app 无法开箱即用。
+曾考虑编译期内嵌进 exe（include_dir + 解压），被否决：exe 膨胀约 11MB，
+且 opencode 本就需要本地磁盘路径的 skill。
+决策：发布包 = exe + 同级 `skills/` 目录（仓库 duang-agent-app/skills/ 为
+发行资产源，含 duang-develop 与 ui-ux-pro 全家桶）。local_skills.rs 解析
+目录（exe 旁优先，开发时向上回退祖先目录命中仓库内 skills/）并递归枚举
+含 SKILL.md 的目录（ui-ux-pro 自身无 SKILL.md，其子目录各是一个 skill）。
+双后端接入方式：
+- codex：start_session 在 initialize 后、thread/start 前调
+  `skills/extraRoots/set` 挂载 skills/ 单根（codex 根扫描递归
+  MAX_SCAN_DEPTH=6，单根覆盖嵌套子技能；实测 codex-cli 0.172.0 探针
+  skills/list 可发现 duang-develop 与 ui-ux-pro-max）。缺目录或旧版
+  codex 无此方法时警告降级，会话照常继续。
+- opencode：无 extraRoots 协议，grill/rebuild 首轮 prompt 附加
+  local_skills::prompt_section 片段（名称 + SKILL.md 绝对路径 +
+  相对路径基准说明），AI 按需读取遵循；codex 不重复附加。
+同名策略：不去重、不写用户全局配置（用户确认默认不重名）；extraRoots
+仅设置 app-server 进程内存态，不触碰 ~/.codex/config.toml。
+设置页：本地 skill 带「本地」徽标、不可禁用（app 依赖其执行任务）；
+skills/ 缺失只提示不报错。SkillInfo.local 字段 serde default 兼容旧数据。
 ```
 
 ## 术语表

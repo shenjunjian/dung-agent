@@ -123,6 +123,12 @@ impl RebuildDialog {
         );
         let weak = cx.weak_entity();
         cx.spawn(async move |this, cx| {
+            // opencode 无 extraRoots 协议：重建 prompt 附加本地 skill 绝对路径
+            // 清单（ADR-0006）；codex 已在 start_session 挂载，不重复附加。
+            let mut prompt = prompt;
+            if agent == AgentKind::Opencode {
+                prompt.push_str(&crate::data::local_skills::local_skills_prompt());
+            }
             let spawn_root = root.clone();
             let spawned = cx
                 .background_spawn(async move { AgentClient::spawn(agent, Some(&spawn_root)) })

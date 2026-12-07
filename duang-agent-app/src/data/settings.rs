@@ -257,12 +257,25 @@ pub struct SkillInfo {
     pub local: bool,
 }
 
-/// 枚举 ~/.codex/skills 下全部 skill（含 .system 子目录内的）。
+/// 枚举 ~/.codex/skills 下全部 skill（含 .system 子目录内的），
+/// 并合并应用本地 skills（exe 旁 skills/ 目录，local=true，ADR-0006）。
+/// 同名不去重（默认不重名）；本地在前、全局在后，各自按 id 排序。
 pub fn list_skills() -> Vec<SkillInfo> {
     let mut out = Vec::new();
     let root = codex_home().join("skills");
     scan_skill_dir(&root, false, &mut out);
     out.sort_by(|a, b| a.id.cmp(&b.id));
+    let local: Vec<SkillInfo> = super::local_skills::scan_local_skills()
+        .iter()
+        .map(super::local_skills::to_skill_info)
+        .collect();
+    merge_skill_lists(local, out)
+}
+
+/// 合并本地与全局 skill 列表（纯函数，便于单测）：本地在前，各自保持入参顺序。
+pub(crate) fn merge_skill_lists(local: Vec<SkillInfo>, global: Vec<SkillInfo>) -> Vec<SkillInfo> {
+    let mut out = local;
+    out.extend(global);
     out
 }
 
@@ -491,6 +504,39 @@ experimental_bearer_token = "9c888f7f-758b-4301-8a87-3befc214bcb4"
         assert_eq!(desc.as_deref(), Some("AI SDK 用法"));
         let (n2, d2) = parse_frontmatter("没有 frontmatter");
         assert!(n2.is_none() && d2.is_none());
+    }
+
+    #[test]
+    fn merge_skill_lists_puts_local_first_and_keeps_both() {
+        let local = vec![SkillInfo {
+            id: "duang-develop".into(),
+            name: "duang-develop".into(),
+            description: String::new(),
+            system: false,
+            local: true,
+        }];
+        let global = vec![SkillInfo {
+            id: "use-ai-sdk".into(),
+            name: "use-ai-sdk".into(),
+            description: String::new(),
+            system: false,
+            local: false,
+        }];
+        let merged = merge_skill_lists(local, global);
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].local, "本地 skill 应排在前面");
+        assert_eq!(merged[0].id, "duang-develop");
+        assert!(!merged[1].local);
+        // 同名不去重（默认不重名，两份都保留）。
+        let dup = merge_skill_lists(
+            vec![SkillInfo { id: "a".into(), name: "a".into(), description: String::new(), system: false, local: true }],
+            vec![SkillInfo { id: "a".into(), name: "a".into(), description: String::new(), system: false, local: false }],
+        );
+        assert_eq!(dup.len(), 2);
+        // 旧 JSON（无 local 字段）反序列化 → local=false。
+        let legacy: SkillInfo =
+            serde_json::from_str(r#"{"id":"x","name":"x","description":"","system":false}"#).unwrap();
+        assert!(!legacy.local);
     }
 
     #[test]

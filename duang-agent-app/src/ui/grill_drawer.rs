@@ -17,7 +17,7 @@ use gpui_kit::*;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::agent::{AgentClient, AgentEvent, AgentQuestion, RequestReply, SessionMode};
+use crate::agent::{AgentClient, AgentEvent, AgentKind, AgentQuestion, RequestReply, SessionMode};
 use crate::data::{settings, ModuleKind};
 use crate::grill;
 use crate::ui::theme::tokens;
@@ -212,6 +212,13 @@ impl GrillDrawer {
         let root = ctx.project_root.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |this, cx| {
+            // opencode 无 extraRoots 协议：首轮 prompt 附加本地 skill 绝对路径
+            // 清单（ADR-0006）；codex 已在 start_session 挂载，不重复附加。
+            // 扫描放在后台 executor，不占 gpui 主线程。start 与重连共用此处。
+            let mut first_prompt = first_prompt;
+            if agent == AgentKind::Opencode {
+                first_prompt.push_str(&crate::data::local_skills::local_skills_prompt());
+            }
             let spawn_root = root.clone();
             let spawned = cx
                 .background_spawn(async move { AgentClient::spawn(agent, Some(&spawn_root)) })

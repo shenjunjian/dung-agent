@@ -207,6 +207,16 @@ impl SettingsDialog {
 
     fn render_skills(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = v_flex().gap_1();
+        // 本地 skills/ 目录缺失提示（ADR-0006）：发布包应含 exe 同级 skills/；
+        // 缺失只提示不报错，会话仍可运行（退回用户环境安装的 skill）。
+        if crate::data::local_skills::resolve_skills_dir().is_none() {
+            list = list.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(tokens::fg_faint())
+                    .child("未发现应用本地 skills/ 目录（发布包应包含 exe 同级的 skills/ 文件夹）"),
+            );
+        }
         if self.skills.is_empty() {
             list = list.child(
                 div()
@@ -250,6 +260,17 @@ impl SettingsDialog {
                                             .text_color(tokens::fg_faint())
                                             .child("系统"),
                                     )
+                                })
+                                .when(skill.local, |r| {
+                                    r.child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .bg(tokens::muted())
+                                            .text_size(px(10.5))
+                                            .text_color(tokens::fg_faint())
+                                            .child("本地"),
+                                    )
                                 }),
                         )
                         .when(!skill.description.is_empty(), |col| {
@@ -261,8 +282,9 @@ impl SettingsDialog {
                             )
                         }),
                 );
-            // 系统 skill 不提供禁用开关（codex 内置，禁用无意义）。
-            if !skill.system {
+            // 系统 skill 不提供禁用开关（codex 内置，禁用无意义）；
+            // 本地 skill 同样不可禁用（app 依赖其执行任务，ADR-0006）。
+            if !skill.system && !skill.local {
                 row = row.child(
                     Switch::new(SharedString::from(format!("skill-switch-{id}")))
                         .checked(enabled)
