@@ -212,8 +212,9 @@ impl CodexClient {
         Ok(result)
     }
 
-    /// 启动会话线程。cwd = 目标项目根；sandbox 只读（grill 阶段不写盘，
-    /// 落盘由应用自己完成）；approvalPolicy never（只读无需审批）。
+    /// 启动只读会话线程。cwd = 目标项目根；sandbox read-only +
+    /// approvalPolicy never。仅探针/查证类用途；grill 与 ReBuild 都需要写盘，
+    /// 走 [`Self::start_thread_write`]。
     pub async fn start_thread(&self, cwd: &Path) -> Result<String, String> {
         let result = self
             .request(
@@ -301,10 +302,14 @@ impl CodexClient {
     }
 
     /// 回复 request_user_input：question id → 答案列表。
+    ///
+    /// 协议要求 `{"answers": {<questionId>: {"answers": [...]}}}`；
+    /// 回审批用的 `{"decision": ...}` 会让 codex 反序列化失败并回空答案，
+    /// AI 收不到内容就会重复问同一个问题（实测教训）。
     pub async fn respond_user_input(
         &self,
         request_id: Value,
-        answers: HashMap<String, Vec<String>>,
+        answers: Vec<(String, Vec<String>)>,
     ) -> Result<(), String> {
         let map: Value = answers
             .into_iter()
@@ -481,8 +486,33 @@ pub fn to_agent_events(event: CodexEvent) -> Vec<AgentEvent> {
                 .and_then(|v| v.as_array())
                 .map(|qs| {
                     qs.iter()
-                        .filter_map(|q| q.get("question").and_then(|v| v.as_str()))
-                        .map(str::to_string)
+                        .enumerate()
+                        .map(|(ix, q)| {
+                            let field = |k: &str| {
+                                q.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+                            };
+                            let id = field("id");
+                            super::AgentQuestion {
+                                // 协议 id 缺失时按序号兜底，保证回答仍能映射回去。
+                                id: if id.is_empty() { format!("q{ix}") } else { id },
+                                text: {
+                                    let t = field("question");
+                                    if t.is_empty() { field("header") } else { t }
+                                },
+                                options: q
+                                    .get("options")
+                                    .and_then(|v| v.as_array())
+                                    .map(|os| {
+                                        os.iter()
+                                            .filter_map(|o| {
+                                                o.get("label").and_then(|v| v.as_str())
+                                            })
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                            }
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -742,10 +772,24 @@ mod tests {
             if description.contains("rm -rf x")));
         let events = to_agent_events(CodexEvent::UserInputRequest {
             request_id: json!(2),
-            params: json!({"questions": [{"question": "模块名称？"}]}),
+            params: json!({"questions": [{"id": "module_name", "question": "模块名称？"}]}),
         });
         assert!(matches!(&events[0], AgentEvent::UserInputRequest { questions, .. }
-            if questions == &["模块名称？"]));
+            if questions.len() == 1
+                && questions[0].id == "module_name"
+                && questions[0].text == "模块名称？"));
+        // 缺 id 时按序号兜底；缺 question 时退回 header；options 提取 label。
+        let events = to_agent_events(CodexEvent::UserInputRequest {
+            request_id: json!(3),
+            params: json!({"questions": [
+                {"header": "名称"},
+                {"id": "q2", "question": "选哪个？", "options": [{"label": "甲"}, {"label": "乙"}]}
+            ]}),
+        });
+        let AgentEvent::UserInputRequest { questions, .. } = &events[0] else { panic!() };
+        assert_eq!(questions[0].id, "q0");
+        assert_eq!(questions[0].text, "名称");
+        assert_eq!(questions[1].options, vec!["甲".to_string(), "乙".to_string()]);
         assert!(matches!(
             to_agent_events(CodexEvent::Disconnected("boom".into()))[0],
             AgentEvent::Disconnected(_)

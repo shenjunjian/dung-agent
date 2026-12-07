@@ -252,7 +252,7 @@ impl RebuildDialog {
                 }
             }
             AgentEvent::UserInputRequest { request_id, questions } => {
-                let q = questions.first().map(String::as_str).unwrap_or("智能体提问");
+                let q = questions.first().map(|q| q.text.as_str()).unwrap_or("智能体提问");
                 self.steps.push(Step {
                     text: format!("？AI 提问: {q}（重建模式暂不支持交互回答，已跳过）"),
                     kind: StepKind::Err,
@@ -361,6 +361,8 @@ impl Render for RebuildDialog {
         div()
             .absolute()
             .inset_0()
+            // 遮罩必须 occlude，否则点击穿透到下层工作台（见 grill_drawer 注释）。
+            .occlude()
             .flex()
             .items_center()
             .justify_center()

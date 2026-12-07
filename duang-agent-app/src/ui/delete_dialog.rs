@@ -65,6 +65,8 @@ impl Render for DeleteDialog {
         div()
             .absolute()
             .inset_0()
+            // 遮罩必须 occlude，否则点击穿透到下层工作台（见 grill_drawer 注释）。
+            .occlude()
             .flex()
             .items_center()
             .justify_center()

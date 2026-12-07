@@ -48,6 +48,17 @@ pub enum SessionMode {
     WorkspaceWrite,
 }
 
+/// 智能体向用户提出的一个问题（结构化，便于按 id 精确回答）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuestion {
+    /// 协议侧的问题 id（codex question.id / opencode field.key）：回答必须按它映射。
+    pub id: String,
+    /// 问题正文（界面显示）。
+    pub text: String,
+    /// 可选项 label（无选项时为空，用户自由输入）。
+    pub options: Vec<String>,
+}
+
 /// 对服务端请求（审批/提问）的统一回复。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestReply {
@@ -74,14 +85,34 @@ pub enum AgentEvent {
     TurnCompleted,
     /// 请求用户审批（命令执行 / 权限），界面显示后回 [`RequestReply`]。
     ApprovalRequest { request_id: Value, description: String },
-    /// 智能体向用户提问。
-    UserInputRequest { request_id: Value, questions: Vec<String> },
+    /// 智能体向用户提问。questions 带协议 id，回答须经 [`AgentClient::answer_questions`]。
+    UserInputRequest { request_id: Value, questions: Vec<AgentQuestion> },
     /// 其它未专门支持的服务端请求（界面显示原文并拒绝）。
     OtherRequest { request_id: Value, method: String },
     /// 服务端错误。
     Error(String),
     /// 连接断开 / 子进程退出（附诊断信息）。
     Disconnected(String),
+}
+
+/// 把用户的一段自由回答分配给各个问题（纯函数，便于单测）。
+///
+/// 界面只有一个输入框，用户一句话往往同时回答本轮全部问题（如
+/// 「id 为 login_container，名称为登录模块容器」）。因此把完整回答
+/// 交给每个问题，由 AI 自行提取——绝不只给第一个问题而让其余拿空答案，
+/// 那正是「AI 重复追问」的成因。空回答返回空表（调用方应改用 Dismiss）。
+pub fn answers_for_questions(
+    questions: &[AgentQuestion],
+    answer_text: &str,
+) -> Vec<(String, Vec<String>)> {
+    let text = answer_text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    questions
+        .iter()
+        .map(|q| (q.id.clone(), vec![text.to_string()]))
+        .collect()
 }
 
 /// 客户端句柄：clone 后可在任意线程发送请求。
@@ -177,6 +208,25 @@ impl AgentClient {
         }
     }
 
+    /// 真实回答智能体的提问（`UserInputRequest`）。
+    ///
+    /// 不能用 [`Self::respond`] 代替：审批的 accept/decline 在提问语义下
+    /// 会让服务端拿到空答案（codex 反序列化失败回空 answers；opencode
+    /// DELETE form 等于取消提问），AI 收不到内容就会重复问同一个问题。
+    /// `answers` 按 [`AgentQuestion::id`] 对齐，缺省的问题回空列表。
+    pub async fn answer_questions(
+        &self,
+        request_id: Value,
+        questions: &[AgentQuestion],
+        answer_text: &str,
+    ) -> Result<(), String> {
+        let answers = answers_for_questions(questions, answer_text);
+        match self {
+            Self::Codex(c) => c.respond_user_input(request_id, answers).await,
+            Self::Opencode(c) => c.reply_question(request_id, questions, answers).await,
+        }
+    }
+
     /// 关闭后端进程。
     pub fn shutdown(&self) {
         match self {
@@ -189,6 +239,24 @@ impl AgentClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_cover_every_question_so_none_gets_empty() {
+        let qs = vec![
+            AgentQuestion { id: "module_id".into(), text: "id？".into(), options: vec![] },
+            AgentQuestion { id: "module_name".into(), text: "名称？".into(), options: vec![] },
+        ];
+        let answer = "id为 login_container, 名称为：登录模块容器";
+        let got = answers_for_questions(&qs, answer);
+        // 两个问题都必须拿到内容：只答第一个会让 AI 重复追问名称。
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "module_id");
+        assert_eq!(got[1].0, "module_name");
+        assert!(got.iter().all(|(_, v)| v == &vec![answer.to_string()]));
+        // 空白回答 → 空表（调用方改用 Dismiss，不提交空答案）。
+        assert!(answers_for_questions(&qs, "   ").is_empty());
+        assert!(answers_for_questions(&[], answer).is_empty());
+    }
 
     #[test]
     fn agent_kind_serde_roundtrip_and_default() {

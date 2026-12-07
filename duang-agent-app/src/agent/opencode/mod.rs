@@ -283,6 +283,34 @@ impl OpencodeClient {
         }
     }
 
+    /// 真实回答提问表单：POST /api/session/{id}/form/{formId}/reply {answer:{key:value}}。
+    ///
+    /// 绝不能用 DELETE form 代替——那是「取消提问」，AI 拿不到答案就会
+    /// 重复问同一个问题（实测教训，与 codex 回 decision 的错误等价）。
+    pub async fn reply_question(
+        &self,
+        request_id: Value,
+        questions: &[super::AgentQuestion],
+        answers: Vec<(String, Vec<String>)>,
+    ) -> Result<(), String> {
+        let Some(id) = request_id.as_str() else {
+            return Err("opencode 表单 id 不是字符串".into());
+        };
+        let Some(session_id) = self.inner.session.lock().unwrap().clone() else {
+            return Err("opencode 会话尚未建立".into());
+        };
+        let answer = question_answer_payload(questions, &answers);
+        if answer.is_empty() {
+            return Err("opencode 提问没有可提交的答案".into());
+        }
+        self.post_json(
+            &format!("/api/session/{session_id}/form/{id}/reply"),
+            &json!({ "answer": answer }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// 在客户端自己的 tokio runtime 上执行异步操作。
     pub fn run<F, Fut, R>(&self, f: F) -> tokio::task::JoinHandle<R>
     where
@@ -360,6 +388,24 @@ async fn stream_sse(
             }
         }
     }
+}
+
+/// 构造 v2 form reply 的 answer 载荷（纯函数，便于单测）。
+///
+/// 键是 field.key（[`super::AgentQuestion::id`]）；单值取字符串，
+/// 多值取数组（多选题）。没有答案的问题不进载荷，避免提交空串。
+fn question_answer_payload(
+    questions: &[super::AgentQuestion],
+    answers: &[(String, Vec<String>)],
+) -> serde_json::Map<String, Value> {
+    let mut answer = serde_json::Map::new();
+    for q in questions {
+        let Some((_, labels)) = answers.iter().find(|(k, _)| k == &q.id) else { continue };
+        let Some(first) = labels.first() else { continue };
+        let value = if labels.len() == 1 { json!(first) } else { json!(labels) };
+        answer.insert(q.id.clone(), value);
+    }
+    answer
 }
 
 fn stderr_suffix(inner: &Arc<Inner>) -> String {
@@ -474,6 +520,31 @@ mod tests {
         assert_eq!(got.canonicalize().unwrap(), exe.canonicalize().unwrap());
         assert!(native_from_cmd_script("\"%~dp0..\\nope\\opencode.exe\"", &bin_dir).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn question_answer_payload_keys_by_field_key() {
+        let qs = vec![
+            super::super::AgentQuestion { id: "module_id".into(), text: "id？".into(), options: vec![] },
+            super::super::AgentQuestion { id: "module_name".into(), text: "名称？".into(), options: vec![] },
+        ];
+        let answers = vec![
+            ("module_id".to_string(), vec!["login_container".to_string()]),
+            ("module_name".to_string(), vec!["登录模块容器".to_string()]),
+        ];
+        let got = question_answer_payload(&qs, &answers);
+        // 单值 → 字符串；两个问题都要有值，否则 AI 会重复追问缺的那个。
+        assert_eq!(got["module_id"], json!("login_container"));
+        assert_eq!(got["module_name"], json!("登录模块容器"));
+        // 多值 → 数组（多选题）。
+        let multi = question_answer_payload(
+            &qs[..1],
+            &[("module_id".to_string(), vec!["a".to_string(), "b".to_string()])],
+        );
+        assert_eq!(multi["module_id"], json!(["a", "b"]));
+        // 无答案的问题不进载荷。
+        assert!(question_answer_payload(&qs, &[]).is_empty());
+        assert!(question_answer_payload(&qs, &[("module_id".to_string(), vec![])]).is_empty());
     }
 
     #[test]

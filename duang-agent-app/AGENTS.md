@@ -12,7 +12,7 @@
 - 模块结构（`src/`）：
   - `agent/`：多智能体后端抽象（逻辑模块）。`mod.rs` 定义 AgentKind / AgentEvent / AgentClient / SessionMode / RequestReply；`codex.rs` 为 `codex app-server` stdio JSON-RPC 客户端；`opencode/` 为私有 `opencode serve` HTTP+SSE 客户端（`mod.rs` 进程与 HTTP，`events.rs` v2 帧→AgentEvent 纯映射）；`runtime.rs` 共享 runtime。
   - `data/`：项目数据模型与持久化（model/store/scan/agents_md/recent/settings）。settings.rs 含所选智能体（AppSettings.agent）、两个 CLI 的版本探测与连接信息读取（脱敏）。
-  - `grill/`：Grill Me 提示词模板与收敛落盘（persist）。
+  - `grill/`：Grill Me 提示词模板（含命令 AI 自行落盘的步骤）与收敛标记解析。`persist.rs` 是应用侧落盘链，改为 AI 直接落盘后已无生产调用者，仅保留单测作备用。
   - `rebuild/`：ReBuild 提示词组装与结果判定（REBUILD_DONE / REBUILD_FAILED）。
   - `ui/`：gpui 界面（workbench / overview / grill_drawer / rebuild_dialog / settings_dialog / theme 等）。grill_drawer 与 rebuild_dialog 只面向统一 AgentEvent 编程，按 settings.agent 拉起后端。
 - `examples/`：联调探针（codex_probe.rs / opencode_probe.rs），验证与本机 CLI 的真实协议链路，随仓库维护。
@@ -81,6 +81,23 @@ CREATE_NO_WINDOW。
 ~/.config/opencode/opencode.json + ~/.local/state/opencode/model.json
 （recent 回退）。应用唯一持久化的选择是 AppSettings.agent（settings.json，
 缺省 codex 兼容旧文件）。Skills 开关是 codex 特有概念，仅 codex 选中时显示。
+
+## ADR-0005
+
+### grill 会话可写，意图落盘由 AI 直接完成
+
+上下文：原设计 grill 只读、由应用 persist.rs 落盘，收敛后才出现「写入」
+按钮。但收敛判定依赖 AI 输出严格的 `MODULE_NAME:` 行前缀，实际模型常写成
+Markdown 加粗/表格/换行，导致按钮永不出现——用户没有任何可用的落盘入口，
+AI 于是自行写盘并撞上 read-only 被拒。该策略事实上从未工作过。
+决策：grill 会话改为 workspace-write（cwd 仍是已打开的项目根），提示词直接
+命令 AI 完成落盘五步：建文件夹（新建草稿）→ 写 AGENTS.md → 更新 duang.json
+（保留其它模块）→ 仅意图文件 pathspec commit（绝不夹带代码、非 git 不 init）
+→ 输出 MODULE_NAME/MODULE_ID 作为落盘完成信号（未真正写盘不得输出）。
+应用侧 apply_result 退化为「核实磁盘 + 同步模块树 + 草稿转正」，绝不重写
+文件，以免覆盖 AI 的实际产出；文件不存在则拒绝转正，避免空壳节点。
+代价：失去应用侧「只提交意图文件」的强制保证，改由提示词约束 AI；
+persist.rs 保留但已无生产调用者。
 ```
 
 ## 术语表
@@ -91,7 +108,7 @@ CREATE_NO_WINDOW。
 _Avoid_: 模型（模型是智能体背后的 LLM，二者不混用）
 
 ** Grill Me **:
-多轮追问钉死模块意图的会话；收敛标记 MODULE_NAME: / MODULE_ID:。
+多轮追问钉死模块意图的会话；会话可写，AI 自行落盘后输出 MODULE_NAME: / MODULE_ID: 作为落盘完成信号。
 
 ** ReBuild **:
 按 AGENTS.md 意图重建模块代码；结果标记 REBUILD_DONE / REBUILD_FAILED:。
@@ -103,6 +120,6 @@ Cargo.toml / Cargo.lock / src/main.rs / src/lib.rs（模块声明）/ examples/�
 
 ## 其它
 
-- grill 会话只读（codex sandbox read-only + approvalPolicy never；opencode 权限请求经审批 UI），落盘由应用自己完成，commit 仅意图文件。
+- grill 会话可写（codex workspace-write + on-request；opencode 由自身权限配置决定，权限请求经审批 UI），cwd = 已打开的项目根。**落盘由 AI 自己完成**：建模块文件夹 → 写 AGENTS.md → 更新 duang.json → 仅意图文件 commit（pathspec 限定，不夹带代码）。应用在收敛后只核实磁盘并同步模块树，不再重写文件。
 - ReBuild 会话可写（codex workspace-write + on-request；opencode 由自身权限配置决定），审批在重建弹窗自动接受（用户已在确认弹窗授权）。
 - 断线重连：grill 携带对话历史重放（generation 代号丢弃旧会话事件）；spawn 可阻塞（opencode 健康等待 ≤60s），必须放 background_spawn，不得阻塞 gpui 主线程。

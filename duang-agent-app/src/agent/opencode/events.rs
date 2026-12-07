@@ -167,18 +167,35 @@ impl FeedState {
             .pointer("/metadata/kind")
             .and_then(Value::as_str)
             == Some("question");
-        let questions: Vec<String> = if is_question {
+        let questions: Vec<super::super::AgentQuestion> = if is_question {
             form.get("fields")
                 .and_then(Value::as_array)
                 .map(|fields| {
                     fields
                         .iter()
-                        .filter_map(|f| {
-                            f.get("description")
+                        .enumerate()
+                        .filter_map(|(ix, f)| {
+                            let text = f
+                                .get("description")
                                 .and_then(Value::as_str)
-                                .or_else(|| f.get("title").and_then(Value::as_str))
+                                .or_else(|| f.get("title").and_then(Value::as_str))?;
+                            // 回答按 field.key 映射（v2 form reply 的 answer 键）。
+                            let key = f.get("key").and_then(Value::as_str).unwrap_or("");
+                            Some(super::super::AgentQuestion {
+                                id: if key.is_empty() { format!("q{ix}") } else { key.to_string() },
+                                text: text.to_string(),
+                                options: f
+                                    .get("options")
+                                    .and_then(Value::as_array)
+                                    .map(|os| {
+                                        os.iter()
+                                            .filter_map(|o| o.get("label").and_then(Value::as_str))
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                            })
                         })
-                        .map(str::to_string)
                         .collect()
                 })
                 .unwrap_or_default()
@@ -339,7 +356,8 @@ mod tests {
             SID,
         );
         assert!(matches!(&out[0], AgentEvent::UserInputRequest { request_id, questions }
-            if request_id == "form_1" && questions == &["模块名称？"]));
+            if request_id == "form_1" && questions.len() == 1
+                && questions[0].id == "q1" && questions[0].text == "模块名称？"));
         let out = feed.map(
             &frame("form.created", json!({"form": {
                 "id": "form_2", "sessionID": SID, "metadata": {"kind": "other"}

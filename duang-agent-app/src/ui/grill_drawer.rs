@@ -17,9 +17,9 @@ use gpui_kit::*;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::agent::{AgentClient, AgentEvent, RequestReply, SessionMode};
+use crate::agent::{AgentClient, AgentEvent, AgentQuestion, RequestReply, SessionMode};
 use crate::data::{settings, ModuleKind};
-use crate::grill::{self, persist};
+use crate::grill;
 use crate::ui::theme::tokens;
 
 /// 抽屉打开时传入的模块上下文。
@@ -100,8 +100,13 @@ pub struct GrillDrawer {
     confirmed_id: Option<String>,
     commit_note: String,
     input: Entity<InputState>,
-    /// codex 审批/询问请求（request_id, 显示文本）。
+    /// codex 审批请求（request_id, 显示文本）。仅命令/权限类，回 accept/decline。
     pending_request: Option<(Value, String)>,
+    /// 智能体的提问（request_id, 结构化问题）。必须按问题 id 真实回答，
+    /// 不能当审批处理：回 accept/decline 会让 AI 拿到空答案并重复追问。
+    pending_question: Option<(Value, Vec<AgentQuestion>)>,
+    /// 已收进对话但尚未发出的用户回答（AI 仍在回复中时排队，本轮结束自动发送）。
+    queued_answer: Option<String>,
     error: Option<String>,
     focus_handle: FocusHandle,
 }
@@ -111,9 +116,8 @@ impl GrillDrawer {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入你的回答…")
         });
-        cx.subscribe(&input, |_this, input, event: &InputEvent, cx| {
+        cx.subscribe(&input, |_this, _input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                let _ = input.read(cx);
                 cx.notify();
             }
         })
@@ -143,6 +147,8 @@ impl GrillDrawer {
             commit_note: String::new(),
             input,
             pending_request: None,
+            pending_question: None,
+            queued_answer: None,
             error: None,
             focus_handle: cx.focus_handle(),
         }
@@ -150,6 +156,15 @@ impl GrillDrawer {
 
     /// 打开抽屉并启动 grill 会话。
     pub fn start(&mut self, ctx: GrillContext, cx: &mut Context<Self>) {
+        // 同一模块的会话正在进行：忽略重复 start，保住多轮对话历史。
+        // 重开同一模块应当继续追问，而不是清空历史让 AI 从头再问一遍。
+        if self.open
+            && self.ctx.as_ref().is_some_and(|c| {
+                c.module_id == ctx.module_id && c.project_root == ctx.project_root
+            })
+        {
+            return;
+        }
         self.close_inner();
         self.open = true;
         self.ctx = Some(ctx.clone());
@@ -223,7 +238,7 @@ impl GrillDrawer {
                     this.client = Some(client.clone());
                     this.pump_events(rx, generation, cx);
                     Some(client.run(move |c| async move {
-                        let thread_id = c.start_session(&root, SessionMode::ReadOnly).await?;
+                        let thread_id = c.start_session(&root, SessionMode::WorkspaceWrite).await?;
                         c.start_turn(&thread_id, &first_prompt).await?;
                         Ok::<String, String>(thread_id)
                     }))
@@ -328,15 +343,23 @@ impl GrillDrawer {
                 // 草稿必须同时确认名称与合法 id 才算收敛。
                 let converged = confirmed_name.is_some() && (!is_draft || confirmed_id.is_some());
                 if converged {
-                    // 收敛：提取新意图与名称，等待用户确认写入。
+                    // 收敛：AI 已在可写会话中落盘。预览以磁盘为准（AI 的实际产出），
+                    // 读不到才退回从回复正文提取，避免预览与磁盘不一致。
                     self.converged_output = output;
-                    self.final_spec = grill::extract_final_spec(&self.converged_output);
                     self.confirmed_name = confirmed_name;
                     self.confirmed_id = confirmed_id;
+                    self.final_spec = self
+                        .read_persisted_spec()
+                        .unwrap_or_else(|| grill::extract_final_spec(&self.converged_output));
                     self.phase = Phase::Converged;
                 } else if self.phase == Phase::WaitingAgent {
                     self.phase = Phase::WaitingUser;
                 }
+                // 本轮结束：把排队的用户回答补发出去（AI 回复期间用户已输入的内容）。
+                if self.phase == Phase::WaitingUser
+                    && let Some(queued) = self.queued_answer.take() {
+                        self.flush_queued(queued, cx);
+                    }
             }
             AgentEvent::MessageCompleted { item_id, text } => {
                 // 无 delta 只有完整文本的后端/路径：补进对应消息（避免空块）。
@@ -367,12 +390,25 @@ impl GrillDrawer {
                 self.pending_request = Some((request_id, description));
             }
             AgentEvent::UserInputRequest { request_id, questions } => {
+                // 提问 ≠ 审批：记下来等用户输入，按问题 id 真实回答。
+                // 同时把问题写进对话流，用户能看到 AI 到底问了什么。
                 let text = if questions.is_empty() {
                     "智能体向你提问".to_string()
                 } else {
-                    questions.join("\n")
+                    questions
+                        .iter()
+                        .map(|q| q.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 };
-                self.pending_request = Some((request_id, text));
+                if !questions.is_empty() {
+                    self.messages.push(ChatMsg { role: Role::Agent, text: text.clone() });
+                }
+                self.pending_question = Some((request_id, questions));
+                // 等用户回答：输入框必须可用，否则回复无处可去。
+                self.streaming_ix = None;
+                self.streaming_item_id = None;
+                self.phase = Phase::WaitingUser;
             }
             AgentEvent::OtherRequest { request_id, method } => {
                 // 未专门支持的请求：显示并拒绝，避免会话卡死。
@@ -425,6 +461,10 @@ impl GrillDrawer {
         if let Some(client) = self.client.take() {
             client.shutdown();
         }
+        // 旧 thread 的待答提问/审批随会话作废：新 thread 会重新提问，
+        // 留着它们会让下一次发送把答案投给已失效的 request_id。
+        self.pending_question = None;
+        self.pending_request = None;
         self.thread_id = None;
         self.phase = Phase::Connecting;
         let mut prompt = grill::build_grill_prompt(
@@ -457,26 +497,83 @@ impl GrillDrawer {
         self.spawn_session(prompt, cx);
     }
 
-    /// 发送用户回答（新一轮 turn）。断线时自动重连并携带这个新回答重放。
+    /// 发送用户回答。
+    ///
+    /// 三条路径，缺一不可（旧实现只认 WaitingUser，其余一律静默 return，
+    /// 用户输入被丢弃且毫无提示，看起来就是「回复丢失、AI 重复追问」）：
+    /// 1. 有待答提问 → 按问题 id 真实回答（不是 accept/decline）；
+    /// 2. AI 仍在回复 → 收进对话并排队，本轮 TurnCompleted 后自动补发；
+    /// 3. 正常等待用户 → 新一轮 turn；断线则携历史重连重放。
     fn send_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() || self.phase != Phase::WaitingUser {
+        if text.trim().is_empty() || !self.open {
+            return;
+        }
+        // 已收敛/已落盘：不再接受追问回答，避免污染已确认的结果。
+        if matches!(self.phase, Phase::Converged | Phase::Persisted) {
             return;
         }
         self.messages.push(ChatMsg { role: Role::User, text: text.clone() });
         self.last_user_answer = Some(text.clone());
-        // 不预置空的 AI 消息：首个 delta 到达时再创建，避免空白块。
-        self.turn_start_ix = self.messages.len();
-        self.streaming_ix = None;
-        self.streaming_item_id = None;
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
+
+        // 路径 1：AI 通过 requestUserInput / question 表单在等答案。
+        if let Some((request_id, questions)) = self.pending_question.take() {
+            let Some(client) = self.client.clone() else {
+                self.error = Some("连接已断开，无法提交回答。请再发送一次以重连。".into());
+                self.disconnected = true;
+                self.phase = Phase::WaitingUser;
+                cx.notify();
+                return;
+            };
+            self.turn_start_ix = self.messages.len();
+            self.streaming_ix = None;
+            self.streaming_item_id = None;
+            self.phase = Phase::WaitingAgent;
+            let generation = self.generation;
+            let weak = cx.weak_entity();
+            let handle = client.run(move |c| async move {
+                c.answer_questions(request_id, &questions, &text).await
+            });
+            cx.spawn(async move |_this, cx| {
+                if let Err(e) = handle.await.map_err(|e| e.to_string()).and_then(|r| r) {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return;
+                        }
+                        this.error = Some(format!("回答提交失败: {e}"));
+                        this.phase = Phase::WaitingUser;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        // 路径 2：AI 正在回复（含连接中）。排队而不是丢弃。
+        if self.phase != Phase::WaitingUser {
+            self.queued_answer = Some(text);
+            self.messages.push(ChatMsg {
+                role: Role::System,
+                text: "AI 正在回复，你的回答已记录，本轮结束后自动发送。".into(),
+            });
+            cx.notify();
+            return;
+        }
+
+        // 路径 3：正常新一轮 turn。
+        self.turn_start_ix = self.messages.len();
+        self.streaming_ix = None;
+        self.streaming_item_id = None;
         // 连接已断开：重连（历史 + 本次回答已入 messages，reconnect 一并带走）。
         if self.disconnected || self.client.is_none() || self.thread_id.is_none() {
             self.messages.push(ChatMsg {
                 role: Role::System,
-                text: "正在重连 codex 并发送你的回答…".into(),
+                text: format!("正在重连 {} 并发送你的回答…", self.agent.label()),
             });
             self.reconnect(cx);
             cx.notify();
@@ -507,7 +604,43 @@ impl GrillDrawer {
         cx.notify();
     }
 
-    /// 回复 codex 的审批/询问。
+    /// 补发排队的用户回答（消息已入列表，这里只负责投递）。
+    fn flush_queued(&mut self, text: String, cx: &mut Context<Self>) {
+        self.last_user_answer = Some(text.clone());
+        self.turn_start_ix = self.messages.len();
+        self.streaming_ix = None;
+        self.streaming_item_id = None;
+        if self.disconnected || self.client.is_none() || self.thread_id.is_none() {
+            self.messages.push(ChatMsg {
+                role: Role::System,
+                text: format!("正在重连 {} 并发送你的回答…", self.agent.label()),
+            });
+            self.reconnect(cx);
+            return;
+        }
+        let (Some(client), Some(thread_id)) = (self.client.clone(), self.thread_id.clone()) else {
+            return;
+        };
+        self.phase = Phase::WaitingAgent;
+        let generation = self.generation;
+        let weak = cx.weak_entity();
+        let handle = client.run(move |c| async move { c.start_turn(&thread_id, &text).await });
+        cx.spawn(async move |_this, cx| {
+            if let Err(e) = handle.await.map_err(|e| e.to_string()).and_then(|r| r) {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    this.error = Some(format!("发送失败: {e}"));
+                    this.phase = Phase::WaitingUser;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 回复命令/权限审批（仅 ApprovalRequest；提问走 send_answer 真实回答）。
     fn answer_request(&mut self, accept: bool, cx: &mut Context<Self>) {
         let Some((request_id, _)) = self.pending_request.take() else { return };
         let Some(client) = self.client.clone() else { return };
@@ -517,63 +650,77 @@ impl GrillDrawer {
         cx.notify();
     }
 
-    /// 确认写入：落盘 + 仅意图文件 commit。草稿走 persist_new_module（建文件夹 + 入图）。
+    /// 落盘目标的相对路径与真实 id：草稿用确认后的新 id 拼父路径，既有模块沿用原值。
+    fn persisted_target(&self) -> Option<(String, String)> {
+        let ctx = self.ctx.as_ref()?;
+        Some(match (&ctx.new_parent_path, &self.confirmed_id) {
+            (Some(parent), Some(new_id)) => (
+                if parent == "." { new_id.clone() } else { format!("{parent}/{new_id}") },
+                new_id.clone(),
+            ),
+            _ => (ctx.module_path.clone(), ctx.module_id.clone()),
+        })
+    }
+
+    /// 读 AI 已落盘的 AGENTS.md（磁盘是权威）。路径未定或文件不存在返回 None。
+    fn read_persisted_spec(&self) -> Option<String> {
+        let ctx = self.ctx.as_ref()?;
+        let (rel_path, _) = self.persisted_target()?;
+        let dir = if rel_path == "." {
+            ctx.project_root.clone()
+        } else {
+            ctx.project_root.join(&rel_path)
+        };
+        crate::data::agents_md::read_spec(&dir).ok().flatten()
+    }
+
+    /// 确认 AI 已落盘的结果：核实磁盘 → 刷新意图缓存 → 草稿转正 → 询问是否立即开发。
+    ///
+    /// 落盘由 AI 在可写会话中直接完成（见 grill 提示词），这里**绝不再写一遍**，
+    /// 否则会用应用侧重建的正文覆盖 AI 的实际产出。应用只做校验与状态同步。
     fn apply_result(&mut self, cx: &mut Context<Self>) {
         let Some(ctx) = self.ctx.clone() else { return };
-        let result = match (&ctx.new_parent_path, &self.confirmed_id) {
-            (Some(parent), Some(new_id)) => persist::persist_new_module(
-                &ctx.project_root,
-                parent,
-                new_id,
-                ctx.kind,
-                &self.final_spec,
-                self.confirmed_name.as_deref(),
-            ),
-            _ => persist::persist_intent(
-                &ctx.project_root,
-                &ctx.module_path,
-                &ctx.module_id,
-                &self.final_spec,
-                self.confirmed_name.as_deref(),
-            ),
+        let Some((rel_path, real_id)) = self.persisted_target() else { return };
+        let dir = if rel_path == "." {
+            ctx.project_root.clone()
+        } else {
+            ctx.project_root.join(&rel_path)
         };
-        match result {
-            Ok(outcome) => {
-                self.commit_note = match outcome.commit {
-                    Some(persist::CommitOutcome::Committed(hash)) => format!("意图已提交 commit {hash}"),
-                    Some(persist::CommitOutcome::NothingToCommit) => "意图与上次提交一致，无新 commit".into(),
-                    Some(persist::CommitOutcome::Failed(e)) => format!("已写盘，但 commit 失败: {e}"),
-                    None => "已写盘。项目不是 git 仓库，未提交（建议先 git init）".into(),
-                };
-                // 草稿转正：通知工作台移除占位节点并选中新模块。
-                if let Some(new_id) = self.confirmed_id.clone()
-                    && ctx.new_parent_path.is_some() {
-                        self.finalized_draft = Some((ctx.module_id.clone(), new_id.clone()));
-                        // 后续「立即开发」用真实 id/path。
-                        if let Some(c) = &mut self.ctx {
-                            c.module_id = new_id.clone();
-                            c.module_path = if ctx.new_parent_path.as_deref() == Some(".") {
-                                new_id.clone()
-                            } else {
-                                format!("{}/{new_id}", ctx.new_parent_path.clone().unwrap_or_default())
-                            };
-                            c.module_name = self.confirmed_name.clone();
-                            c.new_parent_path = None;
-                        }
-                    }
-                self.phase = Phase::Persisted;
-                let written_path = self.ctx.as_ref().map(|c| c.module_path.clone()).unwrap_or(ctx.module_path);
-                self.messages.push(ChatMsg {
-                    role: Role::System,
-                    text: format!("✓ 已写入 {written_path}/AGENTS.md，名称「{}」。{}",
-                        self.confirmed_name.as_deref().unwrap_or(&ctx.module_id),
-                        self.commit_note),
-                });
+        // 以磁盘为准：AI 声称落盘但文件不存在时不转正，避免模块树出现空壳节点。
+        match crate::data::agents_md::read_spec(&dir) {
+            Ok(Some(spec)) => {
+                self.final_spec = spec;
+            }
+            Ok(None) => {
+                self.error = Some(format!(
+                    "AI 未真正落盘：{rel_path}/AGENTS.md 不存在。请让它完成写盘后再确认。"
+                ));
+                cx.notify();
+                return;
             }
             Err(e) => {
-                self.error = Some(format!("写入失败: {e}"));
+                self.error = Some(format!("读取落盘结果失败: {e}"));
+                cx.notify();
+                return;
             }
         }
+        self.commit_note = format!("已由 AI 写入 {rel_path}/AGENTS.md 并更新 duang.json");
+        // 草稿转正：通知工作台移除占位节点并选中新模块（随后重扫载入真实元数据）。
+        if ctx.new_parent_path.is_some() {
+            self.finalized_draft = Some((ctx.module_id.clone(), real_id.clone()));
+            if let Some(c) = &mut self.ctx {
+                c.module_id = real_id;
+                c.module_path = rel_path.clone();
+                c.module_name = self.confirmed_name.clone();
+                c.new_parent_path = None;
+            }
+        }
+        self.phase = Phase::Persisted;
+        self.messages.push(ChatMsg {
+            role: Role::System,
+            text: format!("✓ 已确认落盘 {rel_path}/AGENTS.md，名称「{}」。",
+                self.confirmed_name.as_deref().unwrap_or(&ctx.module_id)),
+        });
         cx.notify();
     }
 
@@ -587,6 +734,8 @@ impl GrillDrawer {
         self.disconnected = false;
         self.last_user_answer = None;
         self.pending_request = None;
+        self.pending_question = None;
+        self.queued_answer = None;
         self.converged_output.clear();
         self.final_spec.clear();
         self.confirmed_name = None;
@@ -643,7 +792,10 @@ impl Render for GrillDrawer {
             .map(|c| c.module_name.clone().unwrap_or_else(|| c.module_id.clone()))
             .unwrap_or_default();
         let phase = self.phase;
-        let can_send = phase == Phase::WaitingUser;
+        // AI 回复中也允许输入（回答会排队，本轮结束自动补发），
+        // 否则用户此刻打的字无处可去 —— 那正是「回复丢失」的观感来源。
+        let can_send = !matches!(phase, Phase::Converged | Phase::Persisted);
+        let has_pending_question = self.pending_question.is_some();
         // 空白消息不渲染（流式占位/异常残留），避免对话里出现空块。
         let messages: Vec<_> = self
             .messages
@@ -657,9 +809,13 @@ impl Render for GrillDrawer {
         let final_spec = self.final_spec.clone();
 
         // 遮罩 + 右侧抽屉（ui1 drawer 布局）。
+        // occlude 必须显式声明：gpui 中 absolute + 背景色只是视觉遮挡，
+        // 不拦鼠标。缺它时点击会穿透到下层工作台按钮——点抽屉「发送」
+        // 会命中底下的「Grill Me」，导致会话重启、整段对话被清空。
         h_flex()
             .absolute()
             .inset_0()
+            .occlude()
             .justify_end()
             .bg(gpui_kit::black().opacity(0.45))
             .child(
@@ -763,7 +919,7 @@ impl Render for GrillDrawer {
                                 ),
                         )
                     })
-                    // 收敛：预览新意图 + 写入按钮。
+                    // 收敛：AI 已在可写会话中落盘，这里预览结果并请用户确认。
                     .when(phase == Phase::Converged, |d| {
                         let confirmed_id = self.confirmed_id.clone();
                         let is_draft = self.ctx.as_ref().is_some_and(|c| c.new_parent_path.is_some());
@@ -778,7 +934,7 @@ impl Render for GrillDrawer {
                                         div()
                                             .text_size(px(12.))
                                             .text_color(tokens::accent())
-                                            .child(format!("确认模块 id：{id}（将创建同名文件夹）")),
+                                            .child(format!("确认模块 id：{id}（同名文件夹）")),
                                     )
                                 })
                                 .child(
@@ -797,9 +953,9 @@ impl Render for GrillDrawer {
                                         .compact()
                                         .icon(Icon::new(IconName::Check))
                                         .label(if is_draft {
-                                            "创建模块 · 写入 AGENTS.md 并提交意图"
+                                            "确认落盘 · 创建模块节点"
                                         } else {
-                                            "写入 AGENTS.md 并提交意图"
+                                            "确认落盘 · 刷新模块意图"
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| this.apply_result(cx))),
                                 ),
@@ -865,10 +1021,14 @@ impl Render for GrillDrawer {
                             div()
                                 .flex_none()
                                 .px_4()
-                                .py_3()
+                                .py_2()
                                 .text_size(px(12.))
                                 .text_color(tokens::fg_faint())
-                                .child("AI 正在思考…"),
+                                .child(if has_pending_question {
+                                    "AI 正在等你的回答：在下方输入后发送。"
+                                } else {
+                                    "AI 正在思考…（此时输入的回答会在本轮结束后自动发送）"
+                                }),
                         )
                     }),
             )

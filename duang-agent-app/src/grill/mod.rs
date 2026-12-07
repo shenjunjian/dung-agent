@@ -32,7 +32,7 @@ pub fn build_grill_prompt(
     };
     let rules = skill_text.unwrap_or(checklist);
     let name_line = name.unwrap_or("（尚未确定，需要向用户确认）");
-    let (module_section, id_checklist, converge_lines) = match new_parent {
+    let (module_section, id_checklist, converge_lines, write_steps) = match new_parent {
         Some(parent) => (
             format!(
                 "- 模块 id：占位 `{id}`（尚未确定）。必须向用户确认新模块 id：仅小写英文字母与下划线（[a-z_]+），\n\
@@ -42,6 +42,10 @@ pub fn build_grill_prompt(
             ),
             "\n- 确认模块 id：仅小写英文字母与下划线（[a-z_]+），严格等于文件夹名，不得与既有模块重复。",
             "`MODULE_NAME: <确认后的模块名称>`\n`MODULE_ID: <确认后的模块 id>`",
+            format!(
+                "这是新建模块：先在父路径 `{parent}` 下创建以确认 id 命名的文件夹\
+                 （`.` 表示项目根，即直接在项目根下建），文件夹名必须严格等于 id。"
+            ),
         ),
         None => (
             format!(
@@ -50,18 +54,38 @@ pub fn build_grill_prompt(
             ),
             "",
             "`MODULE_NAME: <确认后的模块名称>`",
+            format!("模块文件夹已存在（id `{id}`），直接写入，不要另建目录。"),
         ),
     };
     format!(
         "你是 duang-agent 的意图拷问助手（Grill Me）。目标：通过多轮追问把模块意图钉死，\n\
-         直到追问清单中每个字段都有确定值。一次只问最关键的 1-2 个问题，不要替用户假设答案。\n\n\
+         直到追问清单中每个字段都有确定值。一次只问最关键的 1-2 个问题，不要替用户假设答案。\n\
+         当前工作目录就是项目根，你有该项目工作区的写权限。\n\n\
          ## 当前模块\n{module_section}\n\n\
          ## 追问清单{id_checklist}\n{rules}\n\n\
          ## 当前 AGENTS.md\n```markdown\n{current_spec}\n```\n\n\
          ## 用户的新对话\n{user_message}\n\n\
-         ## 收敛后输出\n\
-         当清单全部字段确定后，输出完整的新 AGENTS.md（Markdown），并在末尾单独一行输出\n\
-         {converge_lines}。模块名称必须是易读的显示名（可中文），与 id 区分。\n"
+         ## 收敛后必须自己落盘（不要只输出内容就结束）\n\
+         当清单全部字段确定后，由你直接写盘完成落盘，步骤：\n\
+         1. {write_steps}\n\
+         2. 把完整的新 AGENTS.md 写入该模块文件夹的 `AGENTS.md`（覆盖旧内容）。\n\
+         3. 更新项目根 `duang.json`：先读取现有内容，再登记/更新该模块的\n\
+            `id`、`name`（显示名）、`path`、`kind`；非容器模块的 `buildState` 置为\n\
+            `outdated`（意图已变更、待重建），容器模块保持 `never`。\n\
+            必须保留文件中其它模块与既有字段，不要整体重写丢失信息。\n\
+         4. 若项目是 git 仓库，只提交意图文件（该模块 `AGENTS.md` 与根 `duang.json`），\n\
+            用 pathspec 限定范围，**绝不夹带任何代码文件**；不是 git 仓库则跳过提交，不要 git init。\n\
+         5. 落盘完成后，在回复末尾单独各占一行输出：\n\
+         {converge_lines}\n\
+         模块名称必须是易读的显示名（可中文），与 id 区分。\n\
+         这两行是落盘完成的信号，应用据此刷新模块树；**没有真正写盘就不要输出它们**。\n\n\
+         ## 写盘方式（重要，避免浪费整轮在工具上）\n\
+         - 优先用你的原生文件写入/编辑能力直接写文件，不要用 shell 里的 `apply_patch`：\n\
+           它在 Windows PowerShell 下常被拒绝执行或因引号转义失败（实测教训）。\n\
+         - 必须用 shell 时，一次只写一个文件，避免嵌套引号与 here-doc；\n\
+           写 JSON 用「读原文 → 生成完整新内容 → 整体覆盖写入」，不要做脆弱的上下文匹配补丁。\n\
+         - 同一种方式失败最多再换一次思路；仍不行就如实说明卡在哪，不要反复重试耗尽本轮。\n\
+         - 三个产物（文件夹、AGENTS.md、duang.json）缺一不可，只写其中一个不算落盘完成。\n"
     )
 }
 
@@ -200,6 +224,36 @@ mod tests {
         let container = build_grill_prompt(ModuleKind::Container, "m", None, "", "", None, None);
         assert!(container.contains("不允许有直接代码"));
         assert!(container.contains("容器模块"));
+    }
+
+    #[test]
+    fn prompt_orders_ai_to_persist_intent_itself() {
+        // 落盘由 AI 直接完成（会话可写）：必须明确要求写 AGENTS.md、
+        // 更新 duang.json、只提交意图文件，并以标记行作为落盘完成信号。
+        for new_parent in [None, Some(".")] {
+            let prompt = build_grill_prompt(
+                ModuleKind::Container, "m", None, "", "", None, new_parent,
+            );
+            assert!(prompt.contains("写权限"), "应告知有写权限");
+            assert!(prompt.contains("必须自己落盘"));
+            assert!(prompt.contains("AGENTS.md"));
+            assert!(prompt.contains("duang.json"));
+            assert!(prompt.contains("buildState"));
+            assert!(prompt.contains("绝不夹带任何代码文件"));
+            assert!(prompt.contains("不要 git init"));
+            assert!(prompt.contains("没有真正写盘就不要输出它们"));
+        }
+        // 新建草稿要先建文件夹；既有模块不得另建目录。
+        let draft = build_grill_prompt(
+            ModuleKind::Container, "new_container_1", None, "", "", None, Some("ui_shell"),
+        );
+        assert!(draft.contains("这是新建模块"));
+        assert!(draft.contains("文件夹名必须严格等于 id"));
+        let existing = build_grill_prompt(
+            ModuleKind::Logic, "http_kit", None, "", "", None, None,
+        );
+        assert!(existing.contains("模块文件夹已存在"));
+        assert!(existing.contains("不要另建目录"));
     }
 
     #[test]
