@@ -209,8 +209,9 @@ impl OpencodeClient {
         self.inner.version.lock().unwrap().clone()
     }
 
-    /// 建会话（grill 只读 / rebuild 可写由 opencode 自身权限配置决定，
-    /// 权限请求经 ApprovalRequest 事件回传界面审批）。
+    /// 建会话。grill 与 rebuild 都需要写盘：opencode 的读写权限由其自身
+    /// 权限配置决定（不接受 sandbox 参数），故忽略 mode；权限请求经
+    /// ApprovalRequest 事件回传界面审批。
     pub async fn start_session(&self, cwd: &Path, _mode: SessionMode) -> Result<String, String> {
         let body = json!({"location": {"directory": cwd.to_string_lossy()}});
         let created = self.post_json("/api/session", &body).await?;
