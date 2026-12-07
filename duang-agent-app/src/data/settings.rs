@@ -252,6 +252,9 @@ pub struct SkillInfo {
     pub description: String,
     /// 系统内置 skill（.system 下），界面只展示不建议禁用。
     pub system: bool,
+    /// 应用本地 skill（exe 旁 skills/ 目录），app 依赖其执行任务，不提供禁用开关。
+    #[serde(default)]
+    pub local: bool,
 }
 
 /// 枚举 ~/.codex/skills 下全部 skill（含 .system 子目录内的）。
@@ -286,13 +289,15 @@ fn scan_skill_dir(dir: &Path, system: bool, out: &mut Vec<SkillInfo>) {
                 name: fm_name.unwrap_or(name),
                 description: fm_desc.unwrap_or_default(),
                 system,
+                local: false,
             });
         }
     }
 }
 
 /// 解析 SKILL.md frontmatter 的 name / description（简单 YAML 单行值）。
-fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
+/// local_skills 枚举本地技能时复用同一解析。
+pub(crate) fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
         return (None, None);

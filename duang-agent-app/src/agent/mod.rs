@@ -175,6 +175,16 @@ impl AgentClient {
         match self {
             Self::Codex(c) => {
                 c.initialize().await?;
+                // 挂载应用本地 skills（exe 旁 skills/ 目录，ADR-0006）：
+                // initialize 之后、thread/start 之前。codex 根扫描递归
+                // （MAX_SCAN_DEPTH=6），单根即覆盖 ui-ux-pro 嵌套子技能。
+                // 缺目录跳过；旧版 codex 无 skills/extraRoots/set 时仅警告，
+                // 会话照常继续（退回依赖用户环境安装的 skill）。
+                if let Some(root) = crate::data::local_skills::resolve_skills_dir() {
+                    if let Err(e) = c.set_extra_skill_roots(&[root]).await {
+                        eprintln!("本地 skills 挂载失败（旧版 codex 可能不支持）: {e}");
+                    }
+                }
                 match mode {
                     SessionMode::ReadOnly => c.start_thread(cwd).await,
                     SessionMode::WorkspaceWrite => c.start_thread_write(cwd).await,

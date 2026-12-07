@@ -283,6 +283,29 @@ impl CodexClient {
             .map(|_| ())
     }
 
+    /// 挂载额外 skill 根目录（应用本地 skills/，见 data/local_skills.rs）。
+    ///
+    /// 协议依据：app-server `skills/extraRoots/set`（v2 SkillsExtraRootsSetParams
+    /// {extraRoots}）。挂载后这些根与 ~/.codex/skills 同属 User scope，codex
+    /// 根扫描递归（MAX_SCAN_DEPTH=6），一个根即可覆盖嵌套子技能包。
+    /// 必须在 initialize 之后、thread/start 之前调用；旧版 codex 无此方法时
+    /// 返回 Err，调用方降级为警告继续会话（不中断 grill/rebuild）。
+    pub async fn set_extra_skill_roots(&self, roots: &[PathBuf]) -> Result<(), String> {
+        self.request("skills/extraRoots/set", extra_roots_params(roots))
+            .await
+            .map(|_| ())
+    }
+
+    /// 枚举 codex 已发现的 skill（skills/list，挂载后核实/诊断用）。
+    /// cwds 传目标项目根：skills/list 按 cwd 解析项目层配置。
+    pub async fn list_skills(&self, cwd: &Path) -> Result<Value, String> {
+        self.request(
+            "skills/list",
+            json!({"cwds": [cwd.to_string_lossy()], "forceReload": true}),
+        )
+        .await
+    }
+
     /// 回复服务端请求（统一语义）：审批 accept/decline；提问 Dismiss 回空 answers。
     pub async fn respond_reply(&self, request_id: Value, reply: RequestReply) -> Result<(), String> {
         match reply {
@@ -339,6 +362,13 @@ impl CodexClient {
             *stdin = None;
         }
     }
+}
+
+/// `skills/extraRoots/set` 参数（纯函数，便于单测）。
+/// 协议要求 extraRoots 为绝对路径数组（AbsolutePathBuf）；调用方传入的
+/// 本地 skills 根来自 resolve_skills_dir()，已是绝对路径。
+fn extra_roots_params(roots: &[PathBuf]) -> Value {
+    json!({"extraRoots": roots.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()})
 }
 
 /// 断开原因：基础描述 + 退出码 + stderr 尾部（诊断 shim/配置/网络问题）。
@@ -634,6 +664,16 @@ mod tests {
             ),
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
         })
+    }
+
+    #[test]
+    fn extra_roots_params_serializes_absolute_paths() {
+        // 协议（v2 SkillsExtraRootsSetParams）：{"extraRoots": [绝对路径…]}，
+        // camelCase 键名；空表也要能序列化（挂载清空语义）。
+        let roots = [PathBuf::from("D:/app/skills")];
+        let params = extra_roots_params(&roots);
+        assert_eq!(params, json!({"extraRoots": ["D:/app/skills"]}));
+        assert_eq!(extra_roots_params(&[]), json!({"extraRoots": []}));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //!   概览渲染时箭头方向为 提供方 → 使用方。
 
 pub mod agents_md;
+pub mod local_skills;
 pub mod model;
 pub mod recent;
 pub mod scan;
