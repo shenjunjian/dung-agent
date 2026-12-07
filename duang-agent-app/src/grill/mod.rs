@@ -1,11 +1,11 @@
-//! Grill Me：意图拷问的提示词模板与收敛结果落盘。
+//! Grill Me：意图拷问的提示词模板与收敛标记解析。
 //!
-//! 多轮对话由 codex 会话驱动（plan_phase_03/04 接线）；本模块提供：
+//! 多轮对话由智能体会话驱动；本模块提供：
 //! - 四类模块（root / logic / ui / container）的追问清单模板，均含「确认模块名称」；
 //! - 新建草稿模块的追问模板（额外确认模块 id，收敛输出 MODULE_ID 行）；
-//! - 收敛后的落盘链：写 AGENTS.md → name 回写 duang.json → 仅意图文件 commit。
-
-pub mod persist;
+//! - 命令 AI 自行落盘的步骤（会话可写：建文件夹 → 写 AGENTS.md → 更新 duang.json
+//!   → 仅意图文件 commit），见 ADR-0005；
+//! - 收敛标记（MODULE_NAME / MODULE_ID）与正文的解析。
 
 use crate::data::{is_valid_new_id, ModuleKind};
 

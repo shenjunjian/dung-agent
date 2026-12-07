@@ -12,7 +12,7 @@
 - 模块结构（`src/`）：
   - `agent/`：多智能体后端抽象（逻辑模块）。`mod.rs` 定义 AgentKind / AgentEvent / AgentClient / SessionMode / RequestReply；`codex.rs` 为 `codex app-server` stdio JSON-RPC 客户端；`opencode/` 为私有 `opencode serve` HTTP+SSE 客户端（`mod.rs` 进程与 HTTP，`events.rs` v2 帧→AgentEvent 纯映射）；`runtime.rs` 共享 runtime。
   - `data/`：项目数据模型与持久化（model/store/scan/agents_md/recent/settings）。settings.rs 含所选智能体（AppSettings.agent）、两个 CLI 的版本探测与连接信息读取（脱敏）。
-  - `grill/`：Grill Me 提示词模板（含命令 AI 自行落盘的步骤）与收敛标记解析。`persist.rs` 是应用侧落盘链，改为 AI 直接落盘后已无生产调用者，仅保留单测作备用。
+  - `grill/`：Grill Me 提示词模板（含命令 AI 自行落盘的步骤）与收敛标记解析。落盘由 AI 在可写会话中完成，应用侧只核实磁盘并同步模块树。
   - `rebuild/`：ReBuild 提示词组装与结果判定（REBUILD_DONE / REBUILD_FAILED）。
   - `ui/`：gpui 界面（workbench / overview / grill_drawer / rebuild_dialog / settings_dialog / theme 等）。grill_drawer 与 rebuild_dialog 只面向统一 AgentEvent 编程，按 settings.agent 拉起后端。
 - `examples/`：联调探针（codex_probe.rs / opencode_probe.rs），验证与本机 CLI 的真实协议链路，随仓库维护。
@@ -57,7 +57,13 @@ reqwest 必须 no_proxy（回环密码不得经系统代理）。/api/info 健�
 拿 CLI 版本；POST /api/session {location:{directory}} 建会话；
 POST /api/session/{id}/prompt {text,files} 异步投递；GET /api/event
 （Accept: text/event-stream）收 {type,data} 帧；interrupt / permission
-reply {decision: once|reject}（≥2.0.4 用 decision 键）/ form DELETE 取消提问。
+reply {decision: once|reject}（≥2.0.4 用 decision 键）/ form DELETE 取消提问；
+真实回答提问走 POST /api/session/{id}/form/{formId}/reply {answer:{key:value}}。
+建会话后必须 POST /api/session/{id}/model {model:{providerID,id}} 显式指定模型：
+API 新建 session 不继承 CLI/TUI 选中的模型（那只存在 state 的 model.json
+recent 里），不设会落到服务端默认模型，实测报「This model is not available
+in your country」而设置页显示的却是用户所选。模型取自 settings 的
+config.model → recent 首项。
 协议事实以本机 opencode v2.4.5 探针实测为准。
 
 ## ADR-0003
@@ -97,7 +103,7 @@ AI 于是自行写盘并撞上 read-only 被拒。该策略事实上从未工作
 应用侧 apply_result 退化为「核实磁盘 + 同步模块树 + 草稿转正」，绝不重写
 文件，以免覆盖 AI 的实际产出；文件不存在则拒绝转正，避免空壳节点。
 代价：失去应用侧「只提交意图文件」的强制保证，改由提示词约束 AI；
-persist.rs 保留但已无生产调用者。
+应用侧落盘链 persist.rs 随之删除（已无调用者）。
 ```
 
 ## 术语表

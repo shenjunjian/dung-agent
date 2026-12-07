@@ -222,7 +222,33 @@ impl OpencodeClient {
             .ok_or_else(|| format!("opencode 建会话响应缺少 id: {created}"))?
             .to_string();
         *self.inner.session.lock().unwrap() = Some(id.clone());
+        // 沿用用户在 CLI/设置中选定的模型（config.model → recent 首项）。
+        // 不设则服务端用默认模型，可能与用户所选不同甚至地域不可用。
+        let conn = crate::data::settings::load_opencode_connection();
+        if let (Some(provider), Some(model)) = (conn.provider, conn.model) {
+            self.set_model(&id, &provider, &model).await?;
+        }
         Ok(id)
+    }
+
+    /// 指定本会话使用的模型（POST /api/session/{id}/model）。
+    ///
+    /// 必须显式设置：API 新建的 session 不会继承 CLI/TUI 里选中的模型
+    /// （那存在 state 的 model.json recent 里，只是 TUI 状态），不设就会
+    /// 落到服务端默认模型上——实测表现为「This model is not available in
+    /// your country」，而设置页显示的却是用户选的那个。
+    pub async fn set_model(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        self.post_json(
+            &format!("/api/session/{session_id}/model"),
+            &json!({"model": {"providerID": provider, "id": model}}),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// 发送一轮用户消息（异步投递，回复经 SSE 事件流返回）。
