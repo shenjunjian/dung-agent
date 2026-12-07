@@ -11,7 +11,7 @@
 - reqwest（no_proxy，仅回环 HTTP）+ base64 + futures-util：opencode 本地 HTTP/SSE。
 - 模块结构（`src/`）：
   - `agent/`：多智能体后端抽象（逻辑模块）。`mod.rs` 定义 AgentKind / AgentEvent / AgentClient / SessionMode / RequestReply；`codex.rs` 为 `codex app-server` stdio JSON-RPC 客户端；`opencode/` 为私有 `opencode serve` HTTP+SSE 客户端（`mod.rs` 进程与 HTTP，`events.rs` v2 帧→AgentEvent 纯映射）；`runtime.rs` 共享 runtime。
-  - `data/`：项目数据模型与持久化（model/store/scan/agents_md/recent/settings）。settings.rs 含所选智能体（AppSettings.agent）、两个 CLI 的版本探测与连接信息读取（脱敏）。
+  - `data/`：项目数据模型与持久化（model/store/scan/agents_md/recent/settings）。store 读取 duang.json 时容忍 UTF-8 BOM（AI/PowerShell 写盘常见），写盘统一无 BOM。settings.rs 含所选智能体（AppSettings.agent）、两个 CLI 的版本探测与连接信息读取（脱敏）。
   - `grill/`：Grill Me 提示词模板（含命令 AI 自行落盘的步骤）与收敛标记解析。落盘由 AI 在可写会话中完成，应用侧只核实磁盘并同步模块树。
   - `rebuild/`：ReBuild 提示词组装与结果判定（REBUILD_DONE / REBUILD_FAILED）。
   - `ui/`：gpui 界面（workbench / overview / grill_drawer / rebuild_dialog / settings_dialog / theme 等）。grill_drawer 与 rebuild_dialog 只面向统一 AgentEvent 编程，按 settings.agent 拉起后端。

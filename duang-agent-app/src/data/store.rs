@@ -19,7 +19,9 @@ pub fn load(project_root: &Path) -> io::Result<Option<DuangFile>> {
     let path = duang_path(project_root);
     match fs::read_to_string(&path) {
         Ok(text) => {
-            let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            // 容忍 UTF-8 BOM（如 PowerShell ConvertTo-Json 写出的文件）。
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("{} 解析失败: {e}", path.display()),
@@ -114,6 +116,20 @@ mod tests {
         fs::write(duang_path(&dir), "{ not json").unwrap();
         let err = load(&dir).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_tolerates_utf8_bom() {
+        let dir = scratch_dir("bom");
+        fs::write(
+            duang_path(&dir),
+            "\u{feff}{\"schemaVersion\":\"duang-agent/project@1\",\"modules\":[\
+             {\"id\":\"login_container\",\"path\":\"login_container\",\"kind\":\"container\"}]}",
+        )
+        .unwrap();
+        let f = load(&dir).unwrap().unwrap();
+        assert_eq!(f.module("login_container").unwrap().kind, ModuleKind::Container);
         fs::remove_dir_all(&dir).unwrap();
     }
 
