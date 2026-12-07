@@ -17,8 +17,8 @@ use gpui_kit::*;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::codex::{CodexClient, CodexEvent};
-use crate::data::ModuleKind;
+use crate::agent::{AgentClient, AgentEvent, RequestReply, SessionMode};
+use crate::data::{settings, ModuleKind};
 use crate::grill::{self, persist};
 use crate::ui::theme::tokens;
 
@@ -71,7 +71,9 @@ pub struct GrillDrawer {
     /// 草稿会话被放弃（未落盘即关闭）：占位 id，工作台消费后移除草稿。
     pub abandoned_draft: Option<String>,
     ctx: Option<GrillContext>,
-    client: Option<CodexClient>,
+    client: Option<AgentClient>,
+    /// 本会话使用的智能体（start 时从设置读取，重连沿用）。
+    agent: crate::agent::AgentKind,
     thread_id: Option<String>,
     phase: Phase,
     messages: Vec<ChatMsg>,
@@ -123,6 +125,7 @@ impl GrillDrawer {
             abandoned_draft: None,
             ctx: None,
             client: None,
+            agent: crate::agent::AgentKind::default(),
             thread_id: None,
             phase: Phase::Connecting,
             messages: Vec::new(),
@@ -159,7 +162,9 @@ impl GrillDrawer {
         self.last_user_answer = None;
         self.messages.push(ChatMsg {
             role: Role::System,
-            text: format!("正在连接 codex，对模块「{}」开始意图拷问…", ctx.module_name.as_deref().unwrap_or(&ctx.module_id)),
+            text: format!("正在连接 {}，对模块「{}」开始意图拷问…",
+                settings::load_settings().agent.label(),
+                ctx.module_name.as_deref().unwrap_or(&ctx.module_id)),
         });
         cx.notify();
 
@@ -180,29 +185,54 @@ impl GrillDrawer {
         self.spawn_session(first_prompt, cx);
     }
 
-    /// 拉起 codex 会话并发送首轮 prompt（start 与断线重连共用）。
+    /// 拉起智能体会话并发送首轮 prompt（start 与断线重连共用）。
     /// 每次调用递增 generation：旧会话的排队事件（含 Disconnected）一律丢弃。
+    /// spawn 可能阻塞（opencode serve 健康等待），整体放后台执行器。
     fn spawn_session(&mut self, first_prompt: String, cx: &mut Context<Self>) {
         let Some(ctx) = self.ctx.clone() else { return };
+        self.agent = settings::load_settings().agent;
         self.generation += 1;
         let generation = self.generation;
+        let agent = self.agent;
         let root = ctx.project_root.clone();
-        let Ok((client, rx)) = CodexClient::spawn("codex", Some(&root)) else {
-            self.error = Some("无法启动 codex app-server（请确认本机已安装 codex-cli）".into());
-            cx.notify();
-            return;
-        };
-        self.client = Some(client.clone());
-        self.pump_events(rx, generation, cx);
-
         let weak = cx.weak_entity();
-        let handle = client.run(move |c| async move {
-            c.initialize().await?;
-            let thread_id = c.start_thread(&root).await?;
-            c.start_turn(&thread_id, &first_prompt).await?;
-            Ok::<String, String>(thread_id)
-        });
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
+            let spawn_root = root.clone();
+            let spawned = cx
+                .background_spawn(async move { AgentClient::spawn(agent, Some(&spawn_root)) })
+                .await;
+            let Ok((client, rx)) = spawned else {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    this.error = Some(format!(
+                        "无法启动 {}（请确认本机已安装并在设置中检测通过）",
+                        agent.label()
+                    ));
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(handle) = this
+                .update(cx, |this, cx| {
+                    if this.generation != generation {
+                        client.shutdown();
+                        return None; // 会话已被关闭/重启：丢弃
+                    }
+                    this.client = Some(client.clone());
+                    this.pump_events(rx, generation, cx);
+                    Some(client.run(move |c| async move {
+                        let thread_id = c.start_session(&root, SessionMode::ReadOnly).await?;
+                        c.start_turn(&thread_id, &first_prompt).await?;
+                        Ok::<String, String>(thread_id)
+                    }))
+                })
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
             let result = handle.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = weak.update(cx, |this, cx| {
                 if this.generation != generation {
@@ -225,18 +255,18 @@ impl GrillDrawer {
         .detach();
     }
 
-    /// 把 codex 事件通道桥接到 gpui 主循环。
+    /// 把智能体事件通道桥接到 gpui 主循环。
     /// generation：会话代号。start() 每次递增，旧 pump 醒来发现代号不匹配即退出，
     /// 避免旧会话的排队事件（Disconnected 等）污染新会话。
     fn pump_events(
         &mut self,
-        mut rx: mpsc::UnboundedReceiver<CodexEvent>,
+        mut rx: mpsc::UnboundedReceiver<AgentEvent>,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.recv().await {
-                let done = matches!(event, CodexEvent::Disconnected(_));
+                let done = matches!(event, AgentEvent::Disconnected(_));
                 let _ = this.update(cx, |this, cx| {
                     if this.generation != generation {
                         return; // 旧会话事件：丢弃
@@ -255,9 +285,9 @@ impl GrillDrawer {
         .detach();
     }
 
-    fn handle_event(&mut self, event: CodexEvent, cx: &mut Context<Self>) {
+    fn handle_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
         match event {
-            CodexEvent::MessageDelta { item_id, delta, .. } => {
+            AgentEvent::MessageDelta { item_id, delta } => {
                 // item 切换（一轮里 codex 可能输出多条 agentMessage）→ 另起新消息，
                 // 不再把不同 item 的文本混写进同一条。
                 let same_item = self.streaming_ix.is_some()
@@ -272,7 +302,7 @@ impl GrillDrawer {
                         msg.text.push_str(&delta);
                     }
             }
-            CodexEvent::TurnCompleted(_) => {
+            AgentEvent::TurnCompleted => {
                 // 本轮完整收到回复：连接健康，重置重连计数与待重放消息。
                 self.reconnect_attempts = 0;
                 self.last_user_answer = None;
@@ -308,43 +338,48 @@ impl GrillDrawer {
                     self.phase = Phase::WaitingUser;
                 }
             }
-            CodexEvent::ItemCompleted(params) => {
-                // 命令执行/文件变更等过程项：摘要显示（grill 只读会话通常很少）。
-                if let Some(item) = params.get("item") {
-                    let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if kind == "commandExecution" {
-                        let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                        if !cmd.is_empty() {
-                            self.messages.push(ChatMsg {
-                                role: Role::System,
-                                text: format!("⚙ 执行命令: {cmd}"),
-                            });
-                        }
+            AgentEvent::MessageCompleted { item_id, text } => {
+                // 无 delta 只有完整文本的后端/路径：补进对应消息（避免空块）。
+                if !text.trim().is_empty() {
+                    let same_item = self.streaming_ix.is_some()
+                        && self.streaming_item_id.as_deref() == Some(item_id.as_str());
+                    if !same_item {
+                        self.messages.push(ChatMsg { role: Role::Agent, text: String::new() });
+                        self.streaming_ix = Some(self.messages.len() - 1);
+                        self.streaming_item_id = Some(item_id);
                     }
+                    if let Some(ix) = self.streaming_ix
+                        && let Some(msg) = self.messages.get_mut(ix)
+                        && msg.text.trim().is_empty() {
+                            msg.text = text;
+                        }
                 }
             }
-            CodexEvent::ApprovalRequest { request_id, command, .. } => {
-                self.pending_request = Some((request_id, format!("codex 请求执行命令：{command}")));
+            AgentEvent::CommandExecuted { command, .. } => {
+                // 命令执行过程项：摘要显示（grill 只读会话通常很少）。
+                self.messages.push(ChatMsg {
+                    role: Role::System,
+                    text: format!("⚙ 执行命令: {command}"),
+                });
             }
-            CodexEvent::UserInputRequest { request_id, params } => {
-                let questions = params
-                    .get("questions")
-                    .and_then(|v| v.as_array())
-                    .map(|qs| {
-                        qs.iter()
-                            .filter_map(|q| q.get("question").and_then(|v| v.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_else(|| "codex 向你提问".into());
-                self.pending_request = Some((request_id, questions));
+            AgentEvent::FileChanged { .. } => {}
+            AgentEvent::ApprovalRequest { request_id, description } => {
+                self.pending_request = Some((request_id, description));
             }
-            CodexEvent::OtherRequest { request_id, method, .. } => {
+            AgentEvent::UserInputRequest { request_id, questions } => {
+                let text = if questions.is_empty() {
+                    "智能体向你提问".to_string()
+                } else {
+                    questions.join("\n")
+                };
+                self.pending_request = Some((request_id, text));
+            }
+            AgentEvent::OtherRequest { request_id, method } => {
                 // 未专门支持的请求：显示并拒绝，避免会话卡死。
                 if let Some(client) = &self.client {
                     let c = client.clone();
                     drop(c.run(move |c| async move {
-                        let _ = c.respond(request_id, serde_json::json!({"decision": "decline"})).await;
+                        let _ = c.respond(request_id, RequestReply::Decline).await;
                     }));
                 }
                 self.messages.push(ChatMsg {
@@ -352,10 +387,10 @@ impl GrillDrawer {
                     text: format!("（已自动拒绝未支持的请求: {method}）"),
                 });
             }
-            CodexEvent::Error(msg) => {
+            AgentEvent::Error(msg) => {
                 self.error = Some(msg);
             }
-            CodexEvent::Disconnected(reason) => {
+            AgentEvent::Disconnected(reason) => {
                 if self.open && self.phase != Phase::Persisted {
                     self.error = Some(reason);
                     self.disconnected = true;
@@ -379,7 +414,6 @@ impl GrillDrawer {
                     }
                 }
             }
-            CodexEvent::Ready => {}
         }
         let _ = cx;
     }
@@ -455,7 +489,7 @@ impl GrillDrawer {
         let generation = self.generation;
         let weak = cx.weak_entity();
         let handle = client.run(move |c| async move {
-            c.start_turn(&thread_id, &text).await.map(|_| ())
+            c.start_turn(&thread_id, &text).await
         });
         cx.spawn(async move |_this, cx| {
             if let Err(e) = handle.await.map_err(|e| e.to_string()).and_then(|r| r) {
@@ -478,7 +512,7 @@ impl GrillDrawer {
         let Some((request_id, _)) = self.pending_request.take() else { return };
         let Some(client) = self.client.clone() else { return };
         drop(client.run(move |c| async move {
-            let _ = c.respond_approval(request_id, if accept { "accept" } else { "decline" }).await;
+            let _ = c.respond(request_id, if accept { RequestReply::Accept } else { RequestReply::Decline }).await;
         }));
         cx.notify();
     }

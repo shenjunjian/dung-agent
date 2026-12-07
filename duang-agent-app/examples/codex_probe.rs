@@ -2,7 +2,7 @@
 //! 用法：probe.exe <项目目录>
 //! 只读验证：initialize → initialized → thread/start（read-only sandbox），不发消息、不写盘。
 
-use duang_agent_app::codex::CodexClient;
+use duang_agent_app::agent::codex::CodexClient;
 use std::path::PathBuf;
 
 fn main() {

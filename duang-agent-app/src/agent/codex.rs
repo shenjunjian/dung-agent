@@ -23,6 +23,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
+use super::{AgentEvent, RequestReply, SharedRuntime};
+
 /// 桥接到 UI 的事件（gpui 侧经 channel 接收后 cx.notify）。
 #[derive(Debug, Clone)]
 pub enum CodexEvent {
@@ -44,43 +46,6 @@ pub enum CodexEvent {
     Error(String),
     /// 子进程退出 / IO 断开（附退出码与 stderr 尾部，便于诊断）。
     Disconnected(String),
-}
-
-/// tokio Runtime 的共享持有者。
-///
-/// Runtime::drop 会阻塞等待 worker 退出，**禁止在异步上下文里执行**
-/// （否则 tokio 直接 abort，整个 GUI 进程闪退）。最后一个 Arc 引用可能
-/// 在任意线程（含 tokio worker）归零，因此 RuntimeCell::drop 把 Runtime
-/// 移交给一条专用 std 线程释放，任何归零路径都安全。
-#[derive(Clone)]
-struct SharedRuntime(Arc<RuntimeCell>);
-
-struct RuntimeCell(Mutex<Option<tokio::runtime::Runtime>>);
-
-impl Drop for RuntimeCell {
-    fn drop(&mut self) {
-        if let Some(rt) = self.0.lock().unwrap().take() {
-            std::thread::spawn(move || drop(rt));
-        }
-    }
-}
-
-impl SharedRuntime {
-    fn new(rt: tokio::runtime::Runtime) -> Self {
-        Self(Arc::new(RuntimeCell(Mutex::new(Some(rt)))))
-    }
-
-    fn spawn<F>(&self, fut: F) -> tokio::task::JoinHandle<F::Output>
-    where
-        F: std::future::Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        self.0.0.lock().unwrap().as_ref().expect("runtime alive").spawn(fut)
-    }
-
-    fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
-        self.0.0.lock().unwrap().as_ref().expect("runtime alive").block_on(fut)
-    }
 }
 
 /// 客户端句柄：clone 后可在任意线程发送请求。
@@ -108,12 +73,7 @@ impl CodexClient {
         codex_bin: &str,
         cwd: Option<&Path>,
     ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<CodexEvent>)> {
-        let runtime = SharedRuntime::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?,
-        );
+        let runtime = SharedRuntime::build()?;
         // 传入 "codex" 时解析原生 exe，避开包管理器 shim 链（见模块注释）。
         let bin = if codex_bin == "codex" {
             resolve_codex_bin()
@@ -274,6 +234,28 @@ impl CodexClient {
             .ok_or_else(|| format!("thread/start 响应缺少 thread.id: {result}"))
     }
 
+    /// 启动会话线程（可写工作区，ReBuild 用）。approvalPolicy on-request：
+    /// 命令审批经 ApprovalRequest 事件回传界面处理。
+    pub async fn start_thread_write(&self, cwd: &Path) -> Result<String, String> {
+        let result = self
+            .request(
+                "thread/start",
+                json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "sandbox": "workspace-write",
+                    "approvalPolicy": "on-request",
+                    "ephemeral": true,
+                }),
+            )
+            .await?;
+        result
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("thread/start 响应缺少 thread.id: {result}"))
+    }
+
     /// 发送一轮用户消息（多轮对话复用同一 threadId）。
     pub async fn start_turn(&self, thread_id: &str, text: &str) -> Result<Value, String> {
         self.request(
@@ -298,6 +280,19 @@ impl CodexClient {
         self.request("skills/config/write", json!({"name": name, "enabled": enabled}))
             .await
             .map(|_| ())
+    }
+
+    /// 回复服务端请求（统一语义）：审批 accept/decline；提问 Dismiss 回空 answers。
+    pub async fn respond_reply(&self, request_id: Value, reply: RequestReply) -> Result<(), String> {
+        match reply {
+            RequestReply::Accept => self.respond_approval(request_id, "accept").await,
+            RequestReply::Decline => {
+                self.respond(request_id, json!({"decision": "decline"})).await
+            }
+            RequestReply::Dismiss => {
+                self.respond(request_id, json!({"answers": {}})).await
+            }
+        }
     }
 
     /// 回复命令执行审批。decision: accept | acceptForSession | decline | cancel。
@@ -427,6 +422,77 @@ fn dispatch(inner: &Arc<Inner>, tx: &mpsc::UnboundedSender<CodexEvent>, msg: Val
     };
     if let Some(event) = event {
         let _ = tx.send(event);
+    }
+}
+
+/// 协议事件 → 统一 [`AgentEvent`]（一个协议事件可能拆出多个统一事件）。
+pub fn to_agent_events(event: CodexEvent) -> Vec<AgentEvent> {
+    match event {
+        CodexEvent::Ready => Vec::new(),
+        CodexEvent::MessageDelta { item_id, delta, .. } => {
+            vec![AgentEvent::MessageDelta { item_id, delta }]
+        }
+        CodexEvent::ItemCompleted(params) => {
+            let Some(item) = params.get("item") else { return Vec::new() };
+            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let str_field = |k: &str| {
+                item.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+            };
+            match kind {
+                "commandExecution" => {
+                    let command = str_field("command");
+                    if command.is_empty() {
+                        return Vec::new();
+                    }
+                    vec![AgentEvent::CommandExecuted { command, status: str_field("status") }]
+                }
+                "fileChange" => {
+                    let paths = item
+                        .get("changes")
+                        .and_then(|v| v.as_array())
+                        .map(|cs| {
+                            cs.iter()
+                                .filter_map(|c| c.get("path").and_then(|v| v.as_str()))
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    vec![AgentEvent::FileChanged { paths }]
+                }
+                "agentMessage" => {
+                    vec![AgentEvent::MessageCompleted {
+                        item_id: str_field("id"),
+                        text: str_field("text"),
+                    }]
+                }
+                _ => Vec::new(),
+            }
+        }
+        CodexEvent::TurnCompleted(_) => vec![AgentEvent::TurnCompleted],
+        CodexEvent::ApprovalRequest { request_id, command, .. } => {
+            vec![AgentEvent::ApprovalRequest {
+                request_id,
+                description: format!("请求执行命令：{command}"),
+            }]
+        }
+        CodexEvent::UserInputRequest { request_id, params } => {
+            let questions = params
+                .get("questions")
+                .and_then(|v| v.as_array())
+                .map(|qs| {
+                    qs.iter()
+                        .filter_map(|q| q.get("question").and_then(|v| v.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            vec![AgentEvent::UserInputRequest { request_id, questions }]
+        }
+        CodexEvent::OtherRequest { request_id, method, .. } => {
+            vec![AgentEvent::OtherRequest { request_id, method }]
+        }
+        CodexEvent::Error(msg) => vec![AgentEvent::Error(msg)],
+        CodexEvent::Disconnected(reason) => vec![AgentEvent::Disconnected(reason)],
     }
 }
 
@@ -637,6 +703,53 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn to_agent_events_normalizes_items_and_turn() {
+        // agentMessage → MessageCompleted；commandExecution → CommandExecuted。
+        let events = to_agent_events(CodexEvent::ItemCompleted(json!({
+            "item": {"type": "agentMessage", "id": "i1", "text": "你好"}
+        })));
+        assert!(matches!(&events[0], AgentEvent::MessageCompleted { item_id, text }
+            if item_id == "i1" && text == "你好"));
+        let events = to_agent_events(CodexEvent::ItemCompleted(json!({
+            "item": {"type": "commandExecution", "command": "cargo test", "status": "completed"}
+        })));
+        assert!(matches!(&events[0], AgentEvent::CommandExecuted { command, status }
+            if command == "cargo test" && status == "completed"));
+        let events = to_agent_events(CodexEvent::ItemCompleted(json!({
+            "item": {"type": "fileChange", "changes": [{"path": "a.rs"}, {"path": "b.rs"}]}
+        })));
+        assert!(matches!(&events[0], AgentEvent::FileChanged { paths } if paths == &["a.rs", "b.rs"]));
+        assert!(matches!(
+            to_agent_events(CodexEvent::TurnCompleted(json!({})))[0],
+            AgentEvent::TurnCompleted
+        ));
+        // 未知 item 类型宽容忽略。
+        assert!(to_agent_events(CodexEvent::ItemCompleted(json!({"item": {"type": "future"}}))).is_empty());
+    }
+
+    #[test]
+    fn to_agent_events_maps_requests_and_disconnect() {
+        let events = to_agent_events(CodexEvent::ApprovalRequest {
+            request_id: json!(1),
+            thread_id: "t".into(),
+            command: "rm -rf x".into(),
+            params: json!({}),
+        });
+        assert!(matches!(&events[0], AgentEvent::ApprovalRequest { description, .. }
+            if description.contains("rm -rf x")));
+        let events = to_agent_events(CodexEvent::UserInputRequest {
+            request_id: json!(2),
+            params: json!({"questions": [{"question": "模块名称？"}]}),
+        });
+        assert!(matches!(&events[0], AgentEvent::UserInputRequest { questions, .. }
+            if questions == &["模块名称？"]));
+        assert!(matches!(
+            to_agent_events(CodexEvent::Disconnected("boom".into()))[0],
+            AgentEvent::Disconnected(_)
+        ));
     }
 
     #[test]

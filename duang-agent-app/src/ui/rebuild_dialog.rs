@@ -16,8 +16,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::sync::mpsc;
 
-use crate::codex::{CodexClient, CodexEvent};
-use crate::data::{store, BuildState, ModuleMeta};
+use crate::agent::{AgentClient, AgentEvent, AgentKind, RequestReply, SessionMode};
+use crate::data::{settings, store, BuildState, ModuleMeta};
 use crate::rebuild::{self, RebuildOutcome, UpstreamSpec};
 use crate::ui::theme::tokens;
 
@@ -65,7 +65,9 @@ pub struct RebuildDialog {
     steps: Vec<Step>,
     /// 流式中的助手消息（进度面板底部实时显示）。
     streaming: String,
-    client: Option<CodexClient>,
+    client: Option<AgentClient>,
+    /// 本次重建使用的智能体（start 时从设置读取）。
+    agent: AgentKind,
     thread_id: Option<String>,
     result_note: String,
     focus_handle: FocusHandle,
@@ -80,6 +82,7 @@ impl RebuildDialog {
             steps: Vec::new(),
             streaming: String::new(),
             client: None,
+            agent: AgentKind::default(),
             thread_id: None,
             result_note: String::new(),
             focus_handle: cx.focus_handle(),
@@ -96,28 +99,17 @@ impl RebuildDialog {
         cx.notify();
     }
 
-    /// 开始重建：起 workspace-write 会话，发送重建提示词。
+    /// 开始重建：起可写会话，发送重建提示词。
+    /// spawn 可能阻塞（opencode serve 健康等待），整体放后台执行器。
     fn start(&mut self, cx: &mut Context<Self>) {
         let Some(ctx) = self.ctx.clone() else { return };
+        self.agent = settings::load_settings().agent;
         self.phase = Phase::Running;
-        self.steps.push(Step { text: "正在连接 codex…".into(), kind: StepKind::Info });
+        self.steps.push(Step { text: format!("正在连接 {}…", self.agent.label()), kind: StepKind::Info });
         cx.notify();
 
         let root = ctx.project_root.clone();
-        let module_dir = if ctx.module.path == "." {
-            root.clone()
-        } else {
-            root.join(&ctx.module.path)
-        };
-        let Ok((client, rx)) = CodexClient::spawn("codex", Some(&root)) else {
-            self.phase = Phase::Failed;
-            self.result_note = "无法启动 codex app-server".into();
-            cx.notify();
-            return;
-        };
-        self.client = Some(client.clone());
-        self.pump_events(rx, cx);
-
+        let agent = self.agent;
         let upstreams: Vec<UpstreamSpec<'_>> = ctx
             .upstreams
             .iter()
@@ -130,30 +122,40 @@ impl RebuildDialog {
             &upstreams,
         );
         let weak = cx.weak_entity();
-        let handle = client.run(move |c| async move {
-            c.initialize().await?;
-            // 重建需要写盘：workspace-write，可写根限定为模块文件夹。
-            let thread_id = c
-                .request(
-                    "thread/start",
-                    serde_json::json!({
-                        "cwd": root.to_string_lossy(),
-                        "sandbox": "workspace-write",
-                        "approvalPolicy": "on-request",
-                        "ephemeral": true,
-                    }),
-                )
-                .await?
-                .get("thread")
-                .and_then(|t| t.get("id"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| "thread/start 缺少 thread.id".to_string())?;
-            let _ = module_dir; // 可写范围由 codex workspace 策略管理
-            c.start_turn(&thread_id, &prompt).await?;
-            Ok::<String, String>(thread_id)
-        });
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
+            let spawn_root = root.clone();
+            let spawned = cx
+                .background_spawn(async move { AgentClient::spawn(agent, Some(&spawn_root)) })
+                .await;
+            let Ok((client, rx)) = spawned else {
+                let _ = weak.update(cx, |this, cx| {
+                    this.phase = Phase::Failed;
+                    this.result_note = format!("无法启动 {}（请确认本机已安装）", agent.label());
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(handle) = this
+                .update(cx, |this, cx| {
+                    if this.phase != Phase::Running {
+                        client.shutdown();
+                        return None; // 弹窗已关闭：丢弃
+                    }
+                    this.client = Some(client.clone());
+                    this.pump_events(rx, cx);
+                    Some(client.run(move |c| async move {
+                        // 重建需要写盘：codex workspace-write；opencode 由其权限配置决定，
+                        // 权限请求经 ApprovalRequest 事件回传（本弹窗自动接受，见 handle_event）。
+                        let thread_id = c.start_session(&root, SessionMode::WorkspaceWrite).await?;
+                        c.start_turn(&thread_id, &prompt).await?;
+                        Ok::<String, String>(thread_id)
+                    }))
+                })
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
             let result = handle.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = weak.update(cx, |this, cx| {
                 match result {
@@ -172,10 +174,10 @@ impl RebuildDialog {
         .detach();
     }
 
-    fn pump_events(&mut self, mut rx: mpsc::UnboundedReceiver<CodexEvent>, cx: &mut Context<Self>) {
+    fn pump_events(&mut self, mut rx: mpsc::UnboundedReceiver<AgentEvent>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.recv().await {
-                let done = matches!(event, CodexEvent::Disconnected(_));
+                let done = matches!(event, AgentEvent::Disconnected(_));
                 let _ = this.update(cx, |this, cx| {
                     this.handle_event(event, cx);
                     cx.notify();
@@ -188,56 +190,30 @@ impl RebuildDialog {
         .detach();
     }
 
-    fn handle_event(&mut self, event: CodexEvent, cx: &mut Context<Self>) {
+    fn handle_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
         match event {
-            CodexEvent::MessageDelta { delta, .. } => {
+            AgentEvent::MessageDelta { delta, .. } => {
                 self.streaming.push_str(&delta);
             }
-            CodexEvent::ItemCompleted(params) => {
-                if let Some(item) = params.get("item") {
-                    let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    match kind {
-                        "commandExecution" => {
-                            let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            if !cmd.is_empty() {
-                                self.steps.push(Step {
-                                    text: format!("⚙ {cmd}（{status}）"),
-                                    kind: if status == "failed" { StepKind::Err } else { StepKind::Command },
-                                });
-                            }
-                        }
-                        "fileChange" => {
-                            let changes = item
-                                .get("changes")
-                                .and_then(|v| v.as_array())
-                                .map(|cs| {
-                                    cs.iter()
-                                        .filter_map(|c| c.get("path").and_then(|v| v.as_str()))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                })
-                                .unwrap_or_default();
-                            self.steps.push(Step {
-                                text: format!("✎ 文件变更: {changes}"),
-                                kind: StepKind::FileChange,
-                            });
-                        }
-                        "agentMessage" => {
-                            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            if !text.is_empty() {
-                                self.steps.push(Step {
-                                    text: text.to_string(),
-                                    kind: StepKind::Message,
-                                });
-                            }
-                            self.streaming.clear();
-                        }
-                        _ => {}
-                    }
+            AgentEvent::MessageCompleted { text, .. } => {
+                if !text.trim().is_empty() {
+                    self.steps.push(Step { text, kind: StepKind::Message });
                 }
+                self.streaming.clear();
             }
-            CodexEvent::TurnCompleted(_) => {
+            AgentEvent::CommandExecuted { command, status } => {
+                self.steps.push(Step {
+                    text: format!("⚙ {command}（{status}）"),
+                    kind: if status == "failed" { StepKind::Err } else { StepKind::Command },
+                });
+            }
+            AgentEvent::FileChanged { paths } => {
+                self.steps.push(Step {
+                    text: format!("✎ 文件变更: {}", paths.join(", ")),
+                    kind: StepKind::FileChange,
+                });
+            }
+            AgentEvent::TurnCompleted => {
                 // 汇总最终输出判定结果。
                 let mut output = self
                     .steps
@@ -261,28 +237,22 @@ impl RebuildDialog {
                     }
                 }
             }
-            CodexEvent::ApprovalRequest { request_id, command, .. } => {
-                // 重建会话 on-request：命令审批显示为步骤并自动接受
-                // （用户已在确认弹窗授权重建；危险命令由 codex sandbox 兜底）。
+            AgentEvent::ApprovalRequest { request_id, description } => {
+                // 重建会话：权限审批显示为步骤并自动接受
+                // （用户已在确认弹窗授权重建；危险命令由后端 sandbox/权限兜底）。
                 self.steps.push(Step {
-                    text: format!("⚠ 审批命令: {command}（已自动接受）"),
+                    text: format!("⚠ {description}（已自动接受）"),
                     kind: StepKind::Info,
                 });
                 if let Some(client) = &self.client {
                     let c = client.clone();
                     drop(c.run(move |c| async move {
-                        let _ = c.respond_approval(request_id, "accept").await;
+                        let _ = c.respond(request_id, RequestReply::Accept).await;
                     }));
                 }
             }
-            CodexEvent::UserInputRequest { request_id, params } => {
-                let q = params
-                    .get("questions")
-                    .and_then(|v| v.as_array())
-                    .and_then(|qs| qs.first())
-                    .and_then(|q| q.get("question"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("codex 提问");
+            AgentEvent::UserInputRequest { request_id, questions } => {
+                let q = questions.first().map(String::as_str).unwrap_or("智能体提问");
                 self.steps.push(Step {
                     text: format!("？AI 提问: {q}（重建模式暂不支持交互回答，已跳过）"),
                     kind: StepKind::Err,
@@ -290,11 +260,11 @@ impl RebuildDialog {
                 if let Some(client) = &self.client {
                     let c = client.clone();
                     drop(c.run(move |c| async move {
-                        let _ = c.respond(request_id, serde_json::json!({"answers": {}})).await;
+                        let _ = c.respond(request_id, RequestReply::Dismiss).await;
                     }));
                 }
             }
-            CodexEvent::OtherRequest { request_id, method, .. } => {
+            AgentEvent::OtherRequest { request_id, method } => {
                 self.steps.push(Step {
                     text: format!("（已拒绝未支持的请求: {method}）"),
                     kind: StepKind::Info,
@@ -302,19 +272,18 @@ impl RebuildDialog {
                 if let Some(client) = &self.client {
                     let c = client.clone();
                     drop(c.run(move |c| async move {
-                        let _ = c.respond(request_id, serde_json::json!({"decision": "decline"})).await;
+                        let _ = c.respond(request_id, RequestReply::Decline).await;
                     }));
                 }
             }
-            CodexEvent::Error(msg) => {
+            AgentEvent::Error(msg) => {
                 self.steps.push(Step { text: format!("✗ {msg}"), kind: StepKind::Err });
             }
-            CodexEvent::Disconnected(reason) => {
+            AgentEvent::Disconnected(reason) => {
                 if self.phase == Phase::Running {
                     self.finish(false, format!("连接中断: {reason}"), cx);
                 }
             }
-            CodexEvent::Ready => {}
         }
     }
 

@@ -1,6 +1,9 @@
 //! 设置弹窗（对照 ui1 dlg-settings）：
-//! - codex-cli 模型连接信息：只读、API Key 脱敏（修改模型请用 cc-switch）；
-//! - 全部 skills 列表：开关禁用，状态持久化到应用配置目录。
+//! - 智能体选择：codex-cli / opencode-cli（grillMe / ReBuild 使用所选后端），
+//!   选择即持久化到应用配置目录；
+//! - 所选智能体的模型连接信息：只读、API Key 脱敏（修改模型请用 cc-switch
+//!   或 opencode 自身配置）；
+//! - 全部 skills 列表（仅 codex）：开关禁用，状态持久化到应用配置目录。
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
@@ -10,11 +13,15 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::agent::AgentKind;
 use crate::data::settings::{self, AppSettings, ConnectionInfo, SkillInfo};
 use crate::ui::theme::tokens;
 
 pub struct SettingsDialog {
-    pub connection: ConnectionInfo,
+    pub codex_connection: ConnectionInfo,
+    pub opencode_connection: ConnectionInfo,
+    /// 版本探测已完成（区分「检测中」与「未安装」）。
+    versions_done: bool,
     pub skills: Vec<SkillInfo>,
     pub settings: AppSettings,
     pub open: bool,
@@ -24,7 +31,9 @@ pub struct SettingsDialog {
 impl SettingsDialog {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            connection: settings::load_connection(),
+            codex_connection: settings::load_connection(),
+            opencode_connection: settings::load_opencode_connection(),
+            versions_done: false,
             skills: settings::list_skills(),
             settings: settings::load_settings(),
             open: false,
@@ -32,24 +41,52 @@ impl SettingsDialog {
         }
     }
 
-    /// 打开时刷新本机数据（用户可能刚用 cc-switch 改过配置）。
-    /// CLI 版本经 `codex --version` 后台探测（version.json 是更新缓存，不可信）。
+    /// 打开时刷新本机数据（用户可能刚改过配置）。
+    /// 两个智能体的 CLI 版本都后台探测（`--version`），兼作安装检测。
     pub fn show(&mut self, cx: &mut Context<Self>) {
-        self.connection = settings::load_connection();
+        self.codex_connection = settings::load_connection();
+        self.opencode_connection = settings::load_opencode_connection();
         self.skills = settings::list_skills();
         self.settings = settings::load_settings();
+        self.versions_done = false;
         self.open = true;
         cx.spawn(async move |this, cx| {
-            let version = cx
-                .background_spawn(async { settings::detect_cli_version() })
+            let (codex, opencode) = cx
+                .background_spawn(async {
+                    (
+                        settings::detect_cli_version(),
+                        settings::detect_opencode_cli_version(),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.connection.cli_version = version;
+                this.codex_connection.cli_version = codex;
+                this.opencode_connection.cli_version = opencode;
+                this.versions_done = true;
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// 切换智能体：立即持久化，连接信息面板随选择切换。
+    fn select_agent(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+        if self.settings.agent == kind {
+            return;
+        }
+        self.settings.agent = kind;
+        if let Err(e) = settings::save_settings(&self.settings) {
+            eprintln!("settings save failed: {e}");
+        }
+        cx.notify();
+    }
+
+    fn connection(&self) -> &ConnectionInfo {
+        match self.settings.agent {
+            AgentKind::Codex => &self.codex_connection,
+            AgentKind::Opencode => &self.opencode_connection,
+        }
     }
 
     fn toggle_skill(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
@@ -61,7 +98,7 @@ impl SettingsDialog {
         // 失败不阻断本地状态：下次打开设置页可重试。
         let name = id.to_string();
         cx.spawn(async move |_this, _cx| {
-            let Ok((client, _rx)) = crate::codex::CodexClient::spawn("codex", None) else {
+            let Ok((client, _rx)) = crate::agent::codex::CodexClient::spawn("codex", None) else {
                 return;
             };
             if client.initialize().await.is_ok()
@@ -74,17 +111,78 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// 智能体选择器：两个可点选的卡片（名称 + 安装状态/版本）。
+    fn render_agent_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut row = h_flex().gap_2();
+        for (kind, conn) in [
+            (AgentKind::Codex, &self.codex_connection),
+            (AgentKind::Opencode, &self.opencode_connection),
+        ] {
+            let selected = self.settings.agent == kind;
+            let status = match (&conn.cli_version, self.versions_done) {
+                (Some(v), _) => format!("v{v}"),
+                (None, true) => "未安装".to_string(),
+                (None, false) => "检测中…".to_string(),
+            };
+            let installed = conn.cli_version.is_some() || !self.versions_done;
+            row = row.child(
+                v_flex()
+                    .id(SharedString::from(format!("agent-card-{}", kind.label())))
+                    .flex_1()
+                    .gap_0p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if selected { tokens::accent() } else { tokens::border() })
+                    .bg(if selected { tokens::surface() } else { tokens::card() })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_agent(kind, cx)))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if selected { tokens::fg() } else { tokens::fg_muted() })
+                                    .child(kind.label()),
+                            )
+                            .when(selected, |r| {
+                                r.child(Icon::new(IconName::Check).size_3p5().text_color(tokens::accent()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(if installed { tokens::fg_faint() } else { tokens::danger() })
+                            .child(status),
+                    ),
+            );
+        }
+        row
+    }
+
     fn render_connection(&self) -> impl IntoElement {
-        let c = &self.connection;
-        let rows: Vec<(&str, String)> = vec![
-            ("CLI 版本", c.cli_version.clone().unwrap_or_else(|| "检测中…".into())),
+        let c = self.connection();
+        let mut rows: Vec<(&str, String)> = vec![
+            ("CLI 版本", match (&c.cli_version, self.versions_done) {
+                (Some(v), _) => v.clone(),
+                (None, true) => "未安装".into(),
+                (None, false) => "检测中…".into(),
+            }),
             ("Provider", c.provider_name.clone().or_else(|| c.provider.clone()).unwrap_or_else(|| "默认".into())),
             ("模型", c.model.clone().unwrap_or_else(|| "未配置".into())),
             ("Base URL", c.base_url.clone().unwrap_or_else(|| "—".into())),
-            ("Wire API", c.wire_api.clone().unwrap_or_else(|| "—".into())),
-            ("API Key", c.api_key_digest.clone().unwrap_or_else(|| "无".into())),
-            ("推理强度", c.reasoning_effort.clone().unwrap_or_else(|| "默认".into())),
         ];
+        if self.settings.agent == AgentKind::Codex {
+            rows.push(("Wire API", c.wire_api.clone().unwrap_or_else(|| "—".into())));
+        }
+        rows.push(("API Key", c.api_key_digest.clone().unwrap_or_else(|| "无".into())));
+        if self.settings.agent == AgentKind::Codex {
+            rows.push(("推理强度", c.reasoning_effort.clone().unwrap_or_else(|| "默认".into())));
+        }
         v_flex()
             .gap_1()
             .children(rows.into_iter().map(|(label, value)| {
@@ -186,6 +284,12 @@ impl Render for SettingsDialog {
             return div().into_any_element();
         }
         let skills_count = self.skills.len();
+        let is_codex = self.settings.agent == AgentKind::Codex;
+        let agent_label = self.settings.agent.label();
+        let config_hint = match self.settings.agent {
+            AgentKind::Codex => "修改大模型配置请使用 cc-switch；本应用只读取 ~/.codex/config.toml。",
+            AgentKind::Opencode => "修改大模型配置请编辑 ~/.config/opencode/opencode.json；本应用只读展示。",
+        };
         div()
             .absolute()
             .inset_0()
@@ -236,13 +340,27 @@ impl Render for SettingsDialog {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .child(Icon::new(IconName::Bot).size_3p5().text_color(tokens::sky()))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens::fg())
+                                    .child("智能体（grillMe / ReBuild 使用）"),
+                            ),
+                    )
+                    .child(self.render_agent_selector(cx))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
                             .child(Icon::new(IconName::Plug).size_3p5().text_color(tokens::accent()))
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(tokens::fg())
-                                    .child("codex-cli 模型连接（只读）"),
+                                    .child(format!("{agent_label} 模型连接（只读）")),
                             ),
                     )
                     .child(self.render_connection())
@@ -250,29 +368,31 @@ impl Render for SettingsDialog {
                         div()
                             .text_size(px(11.5))
                             .text_color(tokens::fg_faint())
-                            .child("修改大模型配置请使用 cc-switch；本应用只读取 ~/.codex/config.toml。"),
+                            .child(config_hint),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(IconName::Sparkles).size_3p5().text_color(tokens::violet()))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens::fg())
-                                    .child(format!("Skills（{skills_count}）")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("skills-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(self.render_skills(cx)),
-                    )
+                    .when(is_codex, |d| {
+                        d.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::new(IconName::Sparkles).size_3p5().text_color(tokens::violet()))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens::fg())
+                                        .child(format!("Skills（{skills_count}）")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("skills-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(self.render_skills(cx)),
+                        )
+                    })
                     .child(
                         h_flex()
                             .justify_end()

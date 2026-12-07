@@ -1,0 +1,108 @@
+# duang_agent_app （duang-agent 桌面应用）
+
+## 项目目标
+
+意图编程工作台：扫描项目的模块树（AGENTS.md + duang.json），通过 Grill Me 多轮拷问钉死模块意图，再按意图 ReBuild 重建模块代码。AI 后端使用本机已安装并登录的智能体 CLI（codex-cli / opencode-cli），无需 API 密钥。
+
+## 架构与框架
+
+- Rust 2024 edition + gpui（gpui-pre 0.3.14）+ gpui-kit 0.11 组件库。
+- tokio（客户端专用 runtime，见 `src/agent/runtime.rs` 的 SharedRuntime：Runtime::drop 必须在专用 std 线程执行，禁止在异步上下文 drop）。
+- reqwest（no_proxy，仅回环 HTTP）+ base64 + futures-util：opencode 本地 HTTP/SSE。
+- 模块结构（`src/`）：
+  - `agent/`：多智能体后端抽象（逻辑模块）。`mod.rs` 定义 AgentKind / AgentEvent / AgentClient / SessionMode / RequestReply；`codex.rs` 为 `codex app-server` stdio JSON-RPC 客户端；`opencode/` 为私有 `opencode serve` HTTP+SSE 客户端（`mod.rs` 进程与 HTTP，`events.rs` v2 帧→AgentEvent 纯映射）；`runtime.rs` 共享 runtime。
+  - `data/`：项目数据模型与持久化（model/store/scan/agents_md/recent/settings）。settings.rs 含所选智能体（AppSettings.agent）、两个 CLI 的版本探测与连接信息读取（脱敏）。
+  - `grill/`：Grill Me 提示词模板与收敛落盘（persist）。
+  - `rebuild/`：ReBuild 提示词组装与结果判定（REBUILD_DONE / REBUILD_FAILED）。
+  - `ui/`：gpui 界面（workbench / overview / grill_drawer / rebuild_dialog / settings_dialog / theme 等）。grill_drawer 与 rebuild_dialog 只面向统一 AgentEvent 编程，按 settings.agent 拉起后端。
+- `examples/`：联调探针（codex_probe.rs / opencode_probe.rs），验证与本机 CLI 的真实协议链路，随仓库维护。
+
+## 交付产物与启动
+
+- 交付：Windows 桌面可执行文件（gpui GUI）。
+- 开发：`cargo run`；测试：`cargo test`；探针：`cargo run --example codex_probe` / `cargo run --example opencode_probe`。
+
+## 约束
+
+| 项   | 要求 |
+| ---- | ---- |
+| lint | 无强制 lint；cargo check 必须零 error |
+| 类型 | Rust 强类型 |
+| 测试 | cargo test（内置 #[cfg(test)] 单测；协议映射/解析必须有纯函数单测） |
+| 注释 | AI 输出中文注释，模块头注释说明协议依据与实测教训 |
+
+## 架构决策记录（ADR）
+
+```md
+## ADR-0001
+
+### 多智能体后端抽象（借鉴 wu/crates/agent_harness）
+
+上下文：原先 grillMe / ReBuild 直连手写 codex JSONL 客户端，无法切换后端。
+决策：引入 AgentKind + 统一 AgentEvent + AgentClient 枚举分发（最小契约：
+start_session / start_turn / interrupt / respond / shutdown / run）。
+UI 只面向 AgentEvent；后端协议差异封装在各自模块。新增后端 = 新增一个
+客户端模块 + AgentKind 变体 + AgentClient 分发臂。
+
+## ADR-0002
+
+### opencode 走私有 serve 的 HTTP+SSE，不走 ACP
+
+上下文：opencode 同时提供 `opencode acp`（stdio JSON-RPC）与 `opencode serve`
+（HTTP v2 API + SSE）。wu 实测其 ACP 的 turn 结束信号不可靠（见 wu
+opencode.rs 文件头注释），故弃用。
+决策：拉起私有 `opencode serve --port <随机空闲端口> --hostname 127.0.0.1`，
+随机密码经 OPENCODE_PASSWORD/OPENCODE_SERVER_PASSWORD 注入 + Basic Auth，
+reqwest 必须 no_proxy（回环密码不得经系统代理）。/api/info 健康探测顺带
+拿 CLI 版本；POST /api/session {location:{directory}} 建会话；
+POST /api/session/{id}/prompt {text,files} 异步投递；GET /api/event
+（Accept: text/event-stream）收 {type,data} 帧；interrupt / permission
+reply {decision: once|reject}（≥2.0.4 用 decision 键）/ form DELETE 取消提问。
+协议事实以本机 opencode v2.4.5 探针实测为准。
+
+## ADR-0003
+
+### 直连原生 exe，避开包管理器 shim 链
+
+上下文：PATH 中的 codex/opencode 往往是 pnpm/npm shim（.cmd → node → 原生
+exe）。GUI 无控制台环境下 shim 链的 stdio 转发会中途断开。
+决策：spawn 前解析原生 exe——codex 从 codex.cmd 推导 vendor/<triple>/bin；
+opencode 从 opencode.cmd 直接引用的 @opencode/cli/bin/opencode.exe 推导；
+均支持环境变量覆盖（OPENCODE_EXECUTABLE）。Windows 子进程一律
+CREATE_NO_WINDOW。
+
+## ADR-0004
+
+### 设置只读展示连接信息，不修改大模型配置
+
+上下文：用户用 cc-switch（codex）或 opencode 自身配置管理模型与凭据。
+决策：设置页只读展示 CLI 版本 / provider / model / baseURL / API Key 摘要
+（首4尾4脱敏）；codex 读 ~/.codex/config.toml，opencode 读
+~/.config/opencode/opencode.json + ~/.local/state/opencode/model.json
+（recent 回退）。应用唯一持久化的选择是 AppSettings.agent（settings.json，
+缺省 codex 兼容旧文件）。Skills 开关是 codex 特有概念，仅 codex 选中时显示。
+```
+
+## 术语表
+
+```md
+** 智能体（Agent） **:
+本机已安装的智能体 CLI（codex-cli / opencode-cli），作为 AI 后端。
+_Avoid_: 模型（模型是智能体背后的 LLM，二者不混用）
+
+** Grill Me **:
+多轮追问钉死模块意图的会话；收敛标记 MODULE_NAME: / MODULE_ID:。
+
+** ReBuild **:
+按 AGENTS.md 意图重建模块代码；结果标记 REBUILD_DONE / REBUILD_FAILED:。
+```
+
+### 根模块相关源码
+
+Cargo.toml / Cargo.lock / src/main.rs / src/lib.rs（模块声明）/ examples/。
+
+## 其它
+
+- grill 会话只读（codex sandbox read-only + approvalPolicy never；opencode 权限请求经审批 UI），落盘由应用自己完成，commit 仅意图文件。
+- ReBuild 会话可写（codex workspace-write + on-request；opencode 由自身权限配置决定），审批在重建弹窗自动接受（用户已在确认弹窗授权）。
+- 断线重连：grill 携带对话历史重放（generation 代号丢弃旧会话事件）；spawn 可阻塞（opencode 健康等待 ≤60s），必须放 background_spawn，不得阻塞 gpui 主线程。
